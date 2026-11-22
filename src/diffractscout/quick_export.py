@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import os
 import shutil
 import sys
@@ -18,7 +17,9 @@ from typing import Mapping, Sequence
 
 from .cli_presets import add_analysis_options, resolve_cli_analysis
 from .models import AnalysisSettings, PipelineResult
-from .pipeline import _acquire_transaction_lock, _release_transaction_lock, analyze_cifs
+from .pipeline import analyze_cifs
+from .storage.safety import hardlink_unsupported, reject_reparse_components
+from .storage.transactions import _acquire_transaction_lock, _release_transaction_lock
 from .utils import sha256_file
 
 # Keyword names accepted as AnalysisSettings fields when building defaults.
@@ -44,6 +45,7 @@ def _validate_excel_target(path: Path, *, overwrite: bool) -> None:
 
     if path.is_symlink():
         raise FileExistsError(f"Refusing to replace a symbolic-link Excel target: {path}")
+    reject_reparse_components(path, label="Excel target")
     if not path.exists():
         return
     if not path.is_file():
@@ -123,29 +125,24 @@ def _copy_excel_atomic(source: Path, target: Path, *, overwrite: bool) -> None:
                     "The new file was preserved; rerun with overwrite=True only if intended."
                 ) from exc
             except OSError as exc:
-                unsupported = isinstance(exc, PermissionError) or exc.errno in {
-                    value
-                    for value in (
-                        getattr(errno, "EOPNOTSUPP", None),
-                        getattr(errno, "ENOTSUP", None),
-                        getattr(errno, "EXDEV", None),
-                        getattr(errno, "EPERM", None),
-                        getattr(errno, "ENOSYS", None),
-                    )
-                    if value is not None
-                }
-                if not unsupported:
+                if not hardlink_unsupported(exc):
                     raise
                 descriptor: int | None = None
                 try:
-                    descriptor = os.open(
-                        os.fspath(target),
-                        os.O_CREAT
-                        | os.O_EXCL
-                        | os.O_WRONLY
-                        | getattr(os, "O_BINARY", 0),
-                        0o600,
-                    )
+                    try:
+                        descriptor = os.open(
+                            os.fspath(target),
+                            os.O_CREAT
+                            | os.O_EXCL
+                            | os.O_WRONLY
+                            | getattr(os, "O_BINARY", 0),
+                            0o600,
+                        )
+                    except FileExistsError as exists:
+                        raise FileExistsError(
+                            f"Excel output was created while exporting: {target}. "
+                            "The new file was preserved; rerun with overwrite=True only if intended."
+                        ) from exists
                     fallback_identity = _file_identity(os.fstat(descriptor))
                     with os.fdopen(descriptor, "wb") as destination:
                         descriptor = None
@@ -170,11 +167,6 @@ def _copy_excel_atomic(source: Path, target: Path, *, overwrite: bool) -> None:
                         raise OSError(
                             f"Published Excel output failed integrity verification: {target}"
                         )
-                except FileExistsError as exists:
-                    raise FileExistsError(
-                        f"Excel output was created while exporting: {target}. "
-                        "The new file was preserved; rerun with overwrite=True only if intended."
-                    ) from exists
                 finally:
                     if descriptor is not None:
                         try:
@@ -215,63 +207,21 @@ def _add_bundle_recovery_context(
         error.args = (f"{error}. {context}", *error.args[1:])
 
 
+_DEFAULT_BASE_SETTINGS = AnalysisSettings(
+    input_mode="source",
+    source_preset="Cu Ka",
+    two_theta_min_deg=5.0,
+    two_theta_max_deg=120.0,
+    export_lab_views=True,
+)
+
+
 def _default_settings(**overrides: object) -> AnalysisSettings:
     """Cu Kα, 5–120°, lab views on; other fields match AnalysisSettings defaults."""
 
-    unknown = sorted(str(key) for key in overrides if key not in _SETTINGS_KEYS)
-    if unknown:
-        raise TypeError(
-            "Unexpected keyword arguments for quick_export: " + ", ".join(unknown)
-        )
-
-    energy = overrides.get("energy_keV")
-    wavelength = overrides.get("wavelength_A")
-    has_energy = energy is not None
-    has_wavelength = wavelength is not None
-    if has_energy and has_wavelength:
-        raise ValueError(
-            "quick_export radiation overrides conflict: energy_keV and wavelength_A "
-            "cannot be supplied together."
-        )
-
-    source_preset = str(overrides.get("source_preset", "Cu Ka") or "Cu Ka")
-    explicit_mode = overrides.get("input_mode")
-    if explicit_mode is not None:
-        explicit_mode = str(explicit_mode).strip().lower()
-    if has_energy:
-        inferred_mode = "energy"
-    elif has_wavelength:
-        # Python quick-export preserves the public source + Custom wavelength
-        # contract when the caller explicitly chooses that source.  For all
-        # other cases a wavelength keyword is the wavelength input mode.
-        inferred_mode = "source" if source_preset == "Custom" and explicit_mode in {None, "source"} else "wavelength"
-    else:
-        inferred_mode = None
-    if inferred_mode is not None and explicit_mode is not None and explicit_mode != inferred_mode:
-        raise ValueError(
-            "quick_export radiation override conflicts with explicit input_mode: "
-            f"input_mode={explicit_mode!r} cannot be used with "
-            f"{('energy_keV' if has_energy else 'wavelength_A')}."
-        )
-
-    base: dict[str, object] = {
-        "input_mode": "source",
-        "source_preset": "Cu Ka",
-        "two_theta_min_deg": 5.0,
-        "two_theta_max_deg": 120.0,
-        "export_lab_views": True,
-    }
-    for key, value in overrides.items():
-        base[key] = value
-    if inferred_mode is not None:
-        base["input_mode"] = inferred_mode
-        if inferred_mode == "energy":
-            base["wavelength_A"] = None
-        elif inferred_mode == "wavelength":
-            base["energy_keV"] = None
-        else:
-            base["energy_keV"] = None
-    return _normalize_radiation_settings(AnalysisSettings(**base))  # type: ignore[arg-type]
+    if not overrides:
+        return _normalize_radiation_settings(_DEFAULT_BASE_SETTINGS)
+    return _merge_settings_overrides(_DEFAULT_BASE_SETTINGS, overrides)
 
 
 def _merge_settings_overrides(
@@ -329,12 +279,11 @@ def _merge_settings_overrides(
         return _normalize_radiation_settings(replace(settings, **merged))
     if has_wavelength:
         custom_source_selected = baseline_custom_source or explicit_custom_source
-        if explicit_mode == "wavelength":
-            inferred_mode = "wavelength"
-        elif explicit_mode == "source":
-            inferred_mode = "source" if custom_source_selected else "wavelength"
-        else:
-            inferred_mode = "source" if custom_source_selected else "wavelength"
+        inferred_mode = (
+            "source"
+            if custom_source_selected and explicit_mode != "wavelength"
+            else "wavelength"
+        )
         if explicit_mode is not None and explicit_mode != inferred_mode:
             raise ValueError(
                 "quick_export radiation override conflicts with explicit input_mode: "
@@ -343,6 +292,14 @@ def _merge_settings_overrides(
         merged = dict(overrides)
         merged["input_mode"] = inferred_mode
         merged["energy_keV"] = None
+        return _normalize_radiation_settings(replace(settings, **merged))
+
+    if "source_preset" in overrides and explicit_mode is None:
+        merged = dict(overrides)
+        merged["input_mode"] = "source"
+        if effective_source != "Custom":
+            merged.setdefault("wavelength_A", None)
+            merged.setdefault("energy_keV", None)
         return _normalize_radiation_settings(replace(settings, **merged))
 
     return _normalize_radiation_settings(replace(settings, **overrides))
@@ -387,7 +344,7 @@ def quick_export(
 
     excel_target: Path | None = None
     if output_path.suffix.lower() == ".xlsx":
-        excel_target = output_path if output_path.is_absolute() else output_path.resolve()
+        excel_target = Path(os.path.abspath(os.fspath(output_path)))
         if not include_excel:
             raise ValueError(
                 "An .xlsx output path requires Excel output; include_excel=False "
@@ -401,8 +358,11 @@ def quick_export(
     if excel_target is not None:
         # Keep target preflight, bundle generation, and external workbook
         # publication in one fail-closed logical transaction.
+        reject_reparse_components(excel_target, label="Excel output")
+        excel_target.parent.mkdir(parents=True, exist_ok=True)
         warning_sink: list[str] = []
         lock_path = _acquire_transaction_lock(excel_target, warning_sink=warning_sink)
+        result: PipelineResult | None = None
         try:
             _validate_excel_target(excel_target, overwrite=overwrite)
             result = analyze_cifs(
@@ -432,6 +392,10 @@ def quick_export(
             return result
         finally:
             _release_transaction_lock(lock_path, warning_sink=warning_sink)
+            if result is not None:
+                for warning in warning_sink:
+                    if warning not in result.warnings:
+                        result.warnings.append(warning)
 
     return analyze_cifs(
         inputs,
@@ -491,7 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    from .cli import _pipeline_exit_code, _print_result
+    from .console import _pipeline_exit_code, _print_result
 
     excel_path = args.output if Path(args.output).suffix.lower() == ".xlsx" else None
     _print_result(result, as_json=args.json, excel_path=excel_path)

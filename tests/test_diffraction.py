@@ -377,3 +377,66 @@ def test_frame_transform_required_propagates_to_peak_without_modulus(
         reflection.young_modulus_hkl_normal_GPa is None
         for reflection in result.reflections
     )
+
+
+def test_profile_grid_clamps_ulp_endpoint_without_overshoot(demo_inputs: Path) -> None:
+    structure = load_structure(demo_inputs / "synthetic_fcc_al.cif")
+    exact_grid = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(
+            two_theta_min_deg=10.0,
+            two_theta_max_deg=10.3,
+            step_deg=0.1,
+            include_elasticity=False,
+        ),
+    )
+    assert exact_grid.two_theta_grid.tolist() == pytest.approx([10.0, 10.1, 10.2, 10.3])
+    assert float(np.max(exact_grid.two_theta_grid)) <= 10.3
+
+    truncated_grid = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(
+            two_theta_min_deg=10.0,
+            two_theta_max_deg=10.25,
+            step_deg=0.1,
+            include_elasticity=False,
+        ),
+    )
+    assert truncated_grid.two_theta_grid.tolist() == pytest.approx([10.0, 10.1, 10.2])
+    assert float(np.max(truncated_grid.two_theta_grid)) <= 10.25
+
+
+def test_coincident_peaks_group_across_decimal_rounding_boundary(tmp_path: Path) -> None:
+    cif = tmp_path / "near_cubic.cif"
+    cif.write_text(
+        "\n".join(
+            [
+                "data_near_cubic",
+                "_symmetry_space_group_name_H-M 'P 2 2 2'",
+                "_symmetry_Int_Tables_number 16",
+                "_cell_length_a 3.9999999995",
+                "_cell_length_b 4.0000000002",
+                "_cell_length_c 4.0000000009",
+                "_cell_angle_alpha 90",
+                "_cell_angle_beta 90",
+                "_cell_angle_gamma 90",
+                "loop_",
+                "_atom_site_label",
+                "_atom_site_type_symbol",
+                "_atom_site_fract_x",
+                "_atom_site_fract_y",
+                "_atom_site_fract_z",
+                "Al1 Al 0.0 0.0 0.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    structure = load_structure(cif)
+    result = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(two_theta_min_deg=20.0, two_theta_max_deg=24.0, include_elasticity=False),
+    )
+    assert len(result.reflections) == 3
+    assert all(ref.is_multi_family_peak for ref in result.reflections)
+    assert all(ref.coincident_hkl_family_count == 3 for ref in result.reflections)

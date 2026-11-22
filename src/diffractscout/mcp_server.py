@@ -5,6 +5,7 @@ not import the MCP SDK or start a server.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from typing import Any, Callable
@@ -38,7 +39,8 @@ def create_server():
 
     def invoke(function: Callable, *args, **kwargs):
         try:
-            return function(*args, **kwargs)
+            with contextlib.redirect_stdout(sys.stderr):
+                return function(*args, **kwargs)
         except Exception as exc:
             payload = error_payload(exc)
             return CallToolResult(is_error=True, structured_content=payload,

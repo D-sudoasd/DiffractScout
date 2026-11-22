@@ -210,3 +210,107 @@ def test_explicit_derivations_remain_offline_and_replayable(tmp_path, workflow):
     path = Path(result["output_dir"]) / "replay_request.json"
     replay = WorkflowRequest.from_dict(json.loads(path.read_text()), base_dir=path.parent)
     assert plan_workflow(replay)["ready"]
+
+
+def test_background_batch_skips_relaunching_completed_submission_id(
+    tmp_path: Path, demo_inputs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import diffractscout.workflow.service as service_module
+
+    workspace = tmp_path / "workspace"
+    demo_cif = next(demo_inputs.glob("*.cif"))
+    spawn_calls: list[dict] = []
+
+    class DummyProc:
+        pid = 999999
+
+    def fake_spawn(args: list[str]) -> DummyProc:
+        batch_id = args[args.index("--batch-id") + 1]
+        spawn_calls.append(
+            json.loads((workspace / "batches" / f"{batch_id}.json").read_text())
+        )
+        return DummyProc()
+
+    request = WorkflowRequest(
+        workflow="analyze",
+        inputs=[str(demo_cif)],
+        output_dir=str(workspace / "out_once"),
+        submission_id="dup-sub-1",
+    )
+    completed = run_job(request, workspace=workspace)
+    assert completed["state"] == "completed"
+
+    monkeypatch.setattr(service_module, "_spawn", fake_spawn)
+    second = run_batch([request], workspace=workspace, background=True)
+    assert second["batch_id"] is None
+    assert second["state"] == "completed"
+    assert spawn_calls == []
+
+    fresh = WorkflowRequest(
+        workflow="analyze",
+        inputs=[str(demo_cif)],
+        output_dir=str(workspace / "out_dup"),
+        submission_id="dup-sub-2",
+    )
+    queued = run_batch([fresh, fresh], workspace=workspace, background=True)
+    assert queued["batch_id"] is not None
+    assert len(spawn_calls) == 1
+    assert len(spawn_calls[0]["run_ids"]) == 1
+
+
+def test_preparation_manifest_preserves_summary_and_role(tmp_path: Path) -> None:
+    from diffractscout.utils import sha256_file, write_json
+    from diffractscout.workflow.preparation import manifest
+
+    bundle = tmp_path / "prep_bundle"
+    bundle.mkdir()
+    cif_file = bundle / "alpha.cif"
+    cif_file.write_text("data_a\n", encoding="utf-8")
+    write_json(
+        bundle / "manifest.json",
+        {
+            "schema": "diffractscout_bundle_manifest_v1",
+            "summary": {"phases": 1, "note": "keep"},
+            "files": [
+                {
+                    "path": "alpha.cif",
+                    "role": "alpha",
+                    "sha256": sha256_file(cif_file),
+                    "size_bytes": cif_file.stat().st_size,
+                }
+            ],
+        },
+    )
+    (bundle / "extra.txt").write_text("hi\n", encoding="utf-8")
+    manifest(bundle)
+    updated = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert updated["summary"] == {"phases": 1, "note": "keep"}
+    by_path = {item["path"]: item for item in updated["files"]}
+    assert by_path["alpha.cif"]["role"] == "alpha"
+    assert "extra.txt" in by_path
+
+
+def test_runner_retries_transient_worker_lock_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    import diffractscout.workflow.runner as runner_module
+
+    root = tmp_path / "run_root"
+    root.mkdir()
+    (root / "state.json").write_text('{"attempt": 0, "state": "pending"}', encoding="utf-8")
+    attempts = {"count": 0}
+
+    def flaky_lock(_path: Path):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise BlockingIOError("worker busy")
+        return nullcontext()
+
+    monkeypatch.setattr(runner_module, "file_lock", flaky_lock)
+    monkeypatch.setattr(runner_module.time, "sleep", lambda _secs: None)
+    monkeypatch.setattr(
+        runner_module, "_execute_locked", lambda *_args, **_kwargs: {"state": "completed"}
+    )
+    assert runner_module.execute(root) == {"state": "completed"}
+    assert attempts["count"] == 3

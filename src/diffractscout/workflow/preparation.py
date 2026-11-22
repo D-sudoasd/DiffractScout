@@ -7,17 +7,58 @@ from pathlib import Path
 
 from ..initial_cifs import InitialCifRecord, PrepareCifsResult, _write_csv, prepare_cifs, read_phase_parameters
 from ..phase_cif import adapt_cif, canonicalize_phases, fetch_prototypes
-from ..pipeline import _capture_target_state, _create_staging_output, _validate_output_target, _verify_and_commit
+from ..pipeline import _verify_and_commit
+from ..storage.safety import reject_reparse_components
+from ..storage.transactions import (
+    _capture_target_state,
+    _create_staging_output,
+    _validate_output_target,
+)
 from ..utils import sha256_file, utc_now_iso, write_json
 from .checkpoints import publish_checkpoint, verify_checkpoint
 from .store import read_json
 
 
 def manifest(directory: Path) -> None:
-    write_json(directory / "manifest.json", {"schema": "diffractscout_bundle_manifest_v1",
-        "generated_at_utc": utc_now_iso(), "files": [
-            {"path": path.relative_to(directory).as_posix(), "sha256": sha256_file(path), "size_bytes": path.stat().st_size}
-            for path in sorted(directory.rglob("*")) if path.is_file() and path != directory / "manifest.json"]})
+    manifest_path = directory / "manifest.json"
+    existing_doc: dict = {}
+    existing_by_path: dict[str, dict] = {}
+    if manifest_path.is_file():
+        loaded = read_json(manifest_path)
+        if isinstance(loaded, dict):
+            existing_doc = {
+                key: value
+                for key, value in loaded.items()
+                if key not in {"schema", "generated_at_utc", "files"}
+            }
+            for entry in loaded.get("files", []):
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    existing_by_path[entry["path"]] = {
+                        key: value
+                        for key, value in entry.items()
+                        if key not in {"path", "sha256", "size_bytes"}
+                    }
+    files: list[dict] = []
+    for path in sorted(directory.rglob("*")):
+        reject_reparse_components(path, label="bundle member")
+        if path.is_file() and path != manifest_path:
+            rel = path.relative_to(directory).as_posix()
+            entry = {
+                **existing_by_path.get(rel, {}),
+                "path": rel,
+                "sha256": sha256_file(path),
+                "size_bytes": path.stat().st_size,
+            }
+            files.append(entry)
+    write_json(
+        manifest_path,
+        {
+            **existing_doc,
+            "schema": "diffractscout_bundle_manifest_v1",
+            "generated_at_utc": utc_now_iso(),
+            "files": files,
+        },
+    )
 
 
 def prepare(execution, target: Path, *, provider=None, api_key=None) -> PrepareCifsResult:

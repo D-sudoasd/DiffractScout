@@ -2,21 +2,61 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import math
 import queue
-import re
-import shutil
-import stat
 import subprocess
 import sys
-import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
 from . import __version__
-from .diffraction import ENERGY_WAVELENGTH_KEV_A, X_RAY_SOURCES_A, validate_analysis_settings
+from .desktop.excel_preview import (
+    cleanup_preview_entries,
+    create_preview_copy,
+    validate_excel_copy_target,
+)
+from .desktop.forms import (
+    _ANALYSIS_PRESET_FIELDS,
+    _ENERGY_SHORTCUTS,
+    _PATTERN_AXES,
+    _PROFILE_MODELS,
+    _SHORTCUT_30,
+    _SHORTCUT_83,
+    _SHORTCUT_CU,
+    _SHORTCUT_CUSTOM,
+    _as_bool,  # noqa: F401
+    _optional_float,  # noqa: F401
+    _optional_int,  # noqa: F401
+    _required_float,  # noqa: F401
+    _required_int,  # noqa: F401
+    analysis_settings_from_form,
+    discovery_settings_from_form,
+)
+from .desktop.platform import (
+    _local_input_problem,
+    _parse_drop_paths,
+    canonical_input_identity,
+    cif_file_dialog_types,
+    open_path,
+)
+from .desktop.scrollable import _ScrollableFrame, create_scrollable_panel  # noqa: F401
+from .desktop.startup import (
+    _GUI_DISPLAY_ERROR_MARKERS,  # noqa: F401
+    _GUI_TCL_RESOURCE_FAILURE_MARKERS,  # noqa: F401
+    _GUI_TCL_RESOURCE_FILE_MARKERS,  # noqa: F401
+    _GUI_TCL_RESOURCE_NAME_MARKERS,  # noqa: F401
+    _is_gui_display_initialization_error as _desktop_is_gui_display_error,
+    _is_known_gui_startup_tcl_error as _desktop_is_known_startup_error,
+    _is_tcl_error as _desktop_is_tcl_error,
+    _is_tcl_resource_initialization_error as _desktop_is_tcl_resource_error,
+    _print_startup_error as _desktop_print_startup_error,
+    run_gui_main,
+)
+from .diffraction import ENERGY_WAVELENGTH_KEV_A, X_RAY_SOURCES_A
 from .elasticity_input import parse_cij_matrix_6x6, parse_cij_paste_text, parse_cubic_cij
 from .gui_i18n import DEFAULT_LANG, t
 from .gui_help_text import CHOICE_HELP, CONTROL_HELP, VARIABLE_HELP
@@ -25,8 +65,7 @@ from .gui_theme import (
     TEAL, TEAL_DARK, TEXT, configure_styles,
 )
 from .models import AnalysisSettings, DiscoverySettings, ElasticTensor, PipelineResult
-from .selection import validate_discovery_settings
-from .utils import sha256_file, to_jsonable
+from .utils import to_jsonable
 
 try:  # Tk remains optional on minimal/headless Python installations.
     import tkinter as tk
@@ -43,206 +82,6 @@ except ImportError:  # pragma: no cover - optional dependency
     DND_FILES = None  # type: ignore[assignment]
     TkinterDnD = None  # type: ignore[assignment]
     _HAS_DND = False
-
-_PROFILE_MODELS = ("pseudo_voigt", "gaussian", "lorentzian")
-_PATTERN_AXES = ("two_theta", "d_spacing", "q", "g")
-_SHORTCUT_CU = "Cu Kα"
-_SHORTCUT_30 = "30 keV"
-_SHORTCUT_83 = "83 keV"
-_SHORTCUT_CUSTOM = "Custom"
-_ENERGY_SHORTCUTS = (_SHORTCUT_CU, _SHORTCUT_30, _SHORTCUT_83, _SHORTCUT_CUSTOM)
-_ANALYSIS_PRESET_FIELDS = (
-    "input_mode",
-    "source_preset",
-    "radiation_value",
-    "two_theta_min",
-    "two_theta_max",
-    "step",
-    "fwhm",
-    "eta",
-    "d_min_A",
-    "d_max_A",
-    "profile_model",
-    "pattern_axis",
-    "max_profile_points",
-    "max_reflection_estimate",
-    "include_excel",
-    "include_elasticity",
-    "export_lab_views",
-    "include_patterns",
-    "include_figures",
-    "local_recursive",
-)
-
-
-def canonical_input_identity(path: str | Path) -> str:
-    """Return the stable identity used to bind a user override to one CIF.
-
-    A stem is not an identity: two folders can legitimately contain
-    ``sample.cif`` with different structures.  The pipeline receives the
-    resolved source path, so the GUI keeps the same absolute representation.
-    """
-
-    return str(Path(path).expanduser().resolve(strict=False))
-
-
-def _local_input_problem(path: Path) -> str | None:
-    """Return a concise input error without walking the contents of folders."""
-
-    try:
-        mode = path.stat().st_mode
-    except OSError:
-        return "unavailable"
-    if stat.S_ISDIR(mode):
-        return None
-    if stat.S_ISREG(mode):
-        return None if path.suffix.lower() == ".cif" else "not_cif"
-    return "unsupported"
-
-
-def _required_float(value: object, field: str) -> float:
-    try:
-        parsed = float(str(value).strip())
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be a number.") from exc
-    return parsed
-
-
-def _required_int(value: object, field: str) -> int:
-    text = str(value).strip()
-    try:
-        parsed = int(text)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be an integer.") from exc
-    return parsed
-
-
-def _optional_float(value: object, field: str) -> float | None:
-    text = str(value or "").strip()
-    return None if not text else _required_float(text, field)
-
-
-def _optional_int(value: object, field: str) -> int | None:
-    text = str(value or "").strip()
-    return None if not text else _required_int(text, field)
-
-
-def _as_bool(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "on"}:
-        return True
-    if text in {"0", "false", "no", "off", ""}:
-        return False
-    return bool(value)
-
-
-def analysis_settings_from_form(values: Mapping[str, object]) -> AnalysisSettings:
-    mode = str(values.get("input_mode", "source")).strip().lower()
-    if mode not in {"source", "wavelength", "energy"}:
-        raise ValueError("Radiation mode must be source, wavelength, or energy.")
-    source_preset = str(values.get("source_preset", "Cu Ka") or "Cu Ka")
-    needs_radiation_value = mode in {"wavelength", "energy"} or (
-        mode == "source" and source_preset == "Custom"
-    )
-    # A disabled entry can retain stale text from a previous Custom/energy
-    # selection.  Do not parse it unless the selected mode actually consumes
-    # the value.
-    radiation = (
-        _optional_float(values.get("radiation_value"), "Radiation value")
-        if needs_radiation_value
-        else None
-    )
-    profile_model = str(values.get("profile_model", "pseudo_voigt")).strip()
-    if profile_model not in _PROFILE_MODELS:
-        raise ValueError(
-            f"Profile model must be one of: {', '.join(_PROFILE_MODELS)}."
-        )
-    pattern_axis = str(values.get("pattern_axis", "two_theta")).strip()
-    if pattern_axis not in _PATTERN_AXES:
-        raise ValueError(f"Pattern axis must be one of: {', '.join(_PATTERN_AXES)}.")
-    settings = AnalysisSettings(
-        input_mode=mode,  # type: ignore[arg-type]
-        source_preset=source_preset,
-        wavelength_A=radiation if mode == "wavelength" or (mode == "source" and source_preset == "Custom") else None,
-        energy_keV=radiation if mode == "energy" else None,
-        two_theta_min_deg=_required_float(values.get("two_theta_min", 5), "2θ minimum"),
-        two_theta_max_deg=_required_float(values.get("two_theta_max", 120), "2θ maximum"),
-        step_deg=_required_float(values.get("step", 0.02), "Profile step"),
-        fwhm_deg=_required_float(values.get("fwhm", 0.15), "FWHM"),
-        profile_eta=_required_float(values.get("eta", 0.5), "Pseudo-Voigt η"),
-        include_elasticity=_as_bool(values.get("include_elasticity", True), True),
-        max_profile_points=_required_int(values.get("max_profile_points", 1_000_000), "Maximum profile points"),
-        max_reflection_estimate=_required_int(
-            values.get("max_reflection_estimate", 2_000_000),
-            "Maximum reciprocal candidates",
-        ),
-        d_min_A=_optional_float(values.get("d_min_A"), "d_min_A"),
-        d_max_A=_optional_float(values.get("d_max_A"), "d_max_A"),
-        profile_model=profile_model,  # type: ignore[arg-type]
-        pattern_axis=pattern_axis,  # type: ignore[arg-type]
-        include_figures=_as_bool(values.get("include_figures", False), False),
-        figure_preset=str(values.get("figure_preset", "publication") or "publication"),
-        export_lab_views=_as_bool(values.get("export_lab_views", True), True),
-        include_patterns=_as_bool(values.get("include_patterns", True), True),
-    )
-    validate_analysis_settings(settings)
-    return settings
-
-
-def discovery_settings_from_form(values: Mapping[str, object]) -> DiscoverySettings:
-    mode = str(values.get("mode", "possible_phases")).strip()
-    if mode not in {"possible_phases", "near_stable", "single_chemsys", "mpids_only"}:
-        raise ValueError("Unknown discovery mode.")
-    settings = DiscoverySettings(
-        mode=mode,  # type: ignore[arg-type]
-        e_hull_max_eV_atom=_optional_float(values.get("e_hull_max"), "Maximum energy above hull"),
-        max_subsystem_order=_optional_int(values.get("max_subsystem_order"), "Maximum subsystem order"),
-        max_per_subsystem=_optional_int(values.get("max_per_subsystem"), "Maximum per subsystem"),
-        max_total=_optional_int(values.get("max_total"), "Maximum candidates"),
-        exclude_deprecated=not _as_bool(values.get("include_deprecated", False), False),
-    )
-    validate_discovery_settings(settings)
-    return settings
-
-
-def cif_file_dialog_types(lang: str | None = None) -> tuple[tuple[str, str], tuple[str, str]]:
-    """Return Tk file-dialog types that accept mixed-case CIF suffixes."""
-
-    code = str(lang or DEFAULT_LANG).strip().lower()
-    if code not in {"zh", "en"}:
-        code = DEFAULT_LANG
-    return (
-        (t(code, "filetype_cif"), "*.cif *.CIF"),
-        (t(code, "filetype_all"), "*.*"),
-    )
-
-
-def open_path(path: str | Path) -> None:
-    """Open a file or directory with the platform handler without a shell."""
-
-    target = str(Path(path).expanduser().resolve())
-    if sys.platform.startswith("win"):
-        os.startfile(target)  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", target])
-    else:
-        subprocess.Popen(["xdg-open", target])
-
-
-def _parse_drop_paths(data: str) -> list[Path]:
-    """Parse tkinterdnd2 / Windows brace-wrapped drop payloads into paths."""
-
-    text = str(data or "").strip()
-    if not text:
-        return []
-    # {C:/path with spaces/a.cif} C:/other.cif
-    braced = re.findall(r"\{([^}]*)\}|(\S+)", text)
-    parts = [a or b for a, b in braced if (a or b)]
-    return [Path(item) for item in parts if str(item).strip()]
 
 
 if tk is not None:
@@ -666,140 +505,16 @@ if tk is not None:
         def _make_scrollable(self, parent: Any, *, bg: str = CARD) -> tuple[Any, Any]:
             """Return (outer_frame, interior_frame) with vertical scrollbar + mouse wheel."""
 
-            outer = ttk.Frame(parent, style="Card.TFrame")
-            canvas = tk.Canvas(outer, bg=bg, highlightthickness=0, bd=0)
-            scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=scrollbar.set)
-            scrollbar.pack(side="right", fill="y")
-            canvas.pack(side="left", fill="both", expand=True)
-
-            interior = ttk.Frame(canvas, style="Card.TFrame")
-            window_id = canvas.create_window((0, 0), window=interior, anchor="nw")
-            self._scroll_canvases.append(canvas)
-            self._scroll_interiors.append(interior)
-            focus_bound: set[str] = set()
-            self._scroll_focus_bindings[str(canvas)] = focus_bound
-            wheel_bound: set[str] = set()
-            self._scroll_wheel_bindings[str(canvas)] = wheel_bound
-
-            def _sync_scrollregion(_event: object | None = None) -> None:
-                canvas.configure(scrollregion=canvas.bbox("all"))
-
-            def _sync_width(event: Any) -> None:
-                canvas.itemconfigure(window_id, width=max(int(event.width), 1))
-
-            interior.bind("<Configure>", _sync_scrollregion)
-            canvas.bind("<Configure>", _sync_width)
-
-            def _on_wheel(event: Any) -> str | None:
-                if not canvas.winfo_exists():
-                    return None
-                # Only scroll if content overflows.
-                if canvas.bbox("all") is None:
-                    return None
-                top, bottom = canvas.yview()
-                if top <= 0.0 and bottom >= 1.0:
-                    return None
-                delta = int(getattr(event, "delta", 0) or 0)
-                if delta:
-                    canvas.yview_scroll(int(-delta / 120), "units")
-                elif getattr(event, "num", None) == 4:
-                    canvas.yview_scroll(-3, "units")
-                elif getattr(event, "num", None) == 5:
-                    canvas.yview_scroll(3, "units")
-                return "break"
-
-            def _focus_into_view(event: Any) -> None:
-                """Reveal a focused descendant without changing its input bindings."""
-
-                widget = getattr(event, "widget", None)
-                try:
-                    if widget is None or not canvas.winfo_exists() or not widget.winfo_exists():
-                        return
-                    canvas.update_idletasks()
-                    scrollregion = canvas.bbox("all")
-                    window_bbox = canvas.bbox(window_id)
-                    viewport_height = int(canvas.winfo_height())
-                    if (
-                        scrollregion is None
-                        or window_bbox is None
-                        or viewport_height <= 0
-                        or scrollregion[3] - scrollregion[1] <= viewport_height
-                    ):
-                        return
-                    visible_top = float(canvas.canvasy(0))
-                    visible_bottom = float(canvas.canvasy(viewport_height))
-                    widget_top = float(window_bbox[1] + widget.winfo_rooty() - interior.winfo_rooty())
-                    widget_bottom = widget_top + max(int(widget.winfo_height()), 1)
-                    margin = 4.0
-                    desired_top = visible_top
-                    if widget_top < visible_top + margin:
-                        desired_top = widget_top - margin
-                    elif widget_bottom > visible_bottom - margin:
-                        desired_top = widget_bottom - viewport_height + margin
-                    if desired_top == visible_top:
-                        return
-                    minimum_top = float(scrollregion[1])
-                    maximum_top = max(minimum_top, float(scrollregion[3] - viewport_height))
-                    desired_top = min(max(desired_top, minimum_top), maximum_top)
-                    # Canvas yview fractions are measured against the full
-                    # scrollregion, not only the scrollable remainder.
-                    denominator = max(1.0, float(scrollregion[3] - scrollregion[1]))
-                    canvas.yview_moveto((desired_top - minimum_top) / denominator)
-                except tk.TclError:
-                    return
-
-            def _bind_focus_recursive(widget: Any) -> None:
-                widget_path = str(widget)
-                focusable_classes = {
-                    "Button",
-                    "Checkbutton",
-                    "Entry",
-                    "Listbox",
-                    "Scale",
-                    "Scrollbar",
-                    "Spinbox",
-                    "TButton",
-                    "TCheckbutton",
-                    "TCombobox",
-                    "TEntry",
-                    "TScale",
-                    "TScrollbar",
-                    "Text",
-                }
-                if str(widget.winfo_class()) in focusable_classes and widget_path not in focus_bound:
-                    widget.bind("<FocusIn>", _focus_into_view, add="+")
-                    focus_bound.add(widget_path)
-                if widget.winfo_class() == "TCombobox":
-                    return  # Native drop-down children are Tcl-owned.
-                for child in widget.winfo_children():
-                    _bind_focus_recursive(child)
-
-            def _bind_recursive(widget: Any) -> None:
-                # Entry-like controls own their wheel gestures. In
-                # particular, Tk uses the wheel over a Combobox to change its
-                # current value and Text uses it for its own yview; stealing
-                # either gesture makes editing a long form frustrating.
-                if str(widget.winfo_class()) in {"Text", "TCombobox", "Listbox", "Spinbox"}:
-                    return
-                widget_path = str(widget)
-                for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                    binding_key = f"{widget_path}|{sequence}"
-                    if binding_key not in wheel_bound:
-                        widget.bind(sequence, _on_wheel, add="+")
-                        wheel_bound.add(binding_key)
-                for child in widget.winfo_children():
-                    _bind_recursive(child)
-
-            def _bind_tree(_event: object | None = None) -> None:
-                _bind_focus_recursive(interior)
-                _bind_recursive(interior)
-                _bind_recursive(canvas)
-
-            interior.bind("<Map>", lambda _e: self.after_idle(_bind_tree), add="+")
-            self._scroll_bind_callbacks.append(_bind_tree)
-            self.after_idle(_bind_tree)
-            return outer, interior
+            return create_scrollable_panel(
+                self,
+                parent,
+                bg=bg,
+                scroll_canvases=self._scroll_canvases,
+                scroll_interiors=self._scroll_interiors,
+                scroll_focus_bindings=self._scroll_focus_bindings,
+                scroll_wheel_bindings=self._scroll_wheel_bindings,
+                scroll_bind_callbacks=self._scroll_bind_callbacks,
+            )
 
         def _card_title(self, parent: Any, title_key: str, hint_key: str) -> None:
             title = ttk.Label(parent, text=self._t(title_key), style="Title.TLabel")
@@ -1266,7 +981,7 @@ if tk is not None:
             ):
                 return
             try:
-                from .gui_settings import save_analysis_preset
+                from .presets import save_analysis_preset
 
                 save_analysis_preset(target, self._analysis_preset_values())
                 self._set_status("status_parameters_saved")
@@ -1284,7 +999,7 @@ if tk is not None:
             if not selected:
                 return
             try:
-                from .gui_settings import load_analysis_preset
+                from .presets import load_analysis_preset
 
                 values = load_analysis_preset(Path(selected).expanduser())
                 expected = set(_ANALYSIS_PRESET_FIELDS)
@@ -2500,55 +2215,14 @@ if tk is not None:
         def _preview_workbook(self, workbook: Path) -> Path:
             """Open a temporary copy and retain it if Excel changed its contents."""
 
-            preview_dir = Path(tempfile.mkdtemp(prefix="diffractscout-preview-"))
-            preview_path = preview_dir / workbook.name
-            try:
-                shutil.copy2(workbook, preview_path)
-                original_hash = sha256_file(preview_path)
-            except Exception:
-                shutil.rmtree(preview_dir, ignore_errors=True)
-                raise
+            preview_dir, preview_path, original_hash = create_preview_copy(workbook)
             self._preview_dirs.append((preview_dir, preview_path, original_hash))
             return preview_path
 
         def _cleanup_preview_dirs(self) -> list[Path]:
             """Delete unchanged previews; report changed or still-locked copies."""
 
-            remaining: list[tuple[Path, Path, str]] = []
-            retained: list[Path] = []
-            for preview_dir, preview_path, original_hash in list(self._preview_dirs):
-                try:
-                    if not preview_dir.is_dir():
-                        continue
-                    if preview_path.is_file() and sha256_file(preview_path) != original_hash:
-                        remaining.append((preview_dir, preview_path, original_hash))
-                        retained.append(preview_path)
-                        continue
-                    children = list(preview_dir.iterdir())
-                    if not children:
-                        preview_dir.rmdir()
-                        continue
-                    if (
-                        len(children) != 1
-                        or children[0] != preview_path
-                        or not children[0].is_file()
-                        or children[0].is_symlink()
-                    ):
-                        remaining.append((preview_dir, preview_path, original_hash))
-                        retained.append(preview_dir)
-                        continue
-                    # Remove only the unchanged workbook that the app created.
-                    # Any lock or extra file means a user may still be working
-                    # in this directory, so preserve the whole directory.
-                    children[0].unlink()
-                    preview_dir.rmdir()
-                except OSError:
-                    # Excel may still hold the file open. Keep it and show the
-                    # path to the user instead of losing saved workbook edits.
-                    remaining.append((preview_dir, preview_path, original_hash))
-                    retained.append(
-                        preview_path if preview_path.exists() else preview_dir
-                    )
+            remaining, retained = cleanup_preview_entries(list(self._preview_dirs))
             self._preview_dirs = remaining
             return retained
 
@@ -2600,21 +2274,11 @@ if tk is not None:
                 )
                 if not selected:
                     return
-                requested = Path(selected).expanduser()
-                if requested.is_symlink():
-                    raise ValueError(self._t("err_excel_copy_symlink"))
-                target = requested.parent.resolve(strict=False) / requested.name
-                try:
-                    target.relative_to(bundle)
-                except ValueError:
-                    pass
-                else:
-                    raise ValueError(self._t("err_excel_copy_in_bundle"))
-                if target.suffix.lower() != ".xlsx":
-                    raise ValueError(self._t("err_excel_copy_extension"))
-                exists = target.exists()
-                if exists and not target.is_file():
-                    raise ValueError(self._t("err_excel_copy_not_file"))
+                target, exists = validate_excel_copy_target(
+                    selected,
+                    bundle=bundle,
+                    translate=self._t,
+                )
                 if exists and not messagebox.askyesno(
                     self._t("dialog_overwrite_excel_title"),
                     self._t("dialog_overwrite_excel_message", path=target),
@@ -2640,8 +2304,21 @@ if tk is not None:
 
         def destroy(self) -> None:
             self._cancel_scheduled_callbacks()
-            self.help.destroy()
-            super().destroy()
+            tasks_view = getattr(self, "tasks_view", None)
+            if tasks_view is not None and hasattr(tasks_view, "wait_background"):
+                tasks_view._closed = True
+                tasks_view.wait_background(timeout=1.0)
+            if getattr(self, "help", None) is not None:
+                try:
+                    self.help.destroy()
+                except tk.TclError:
+                    pass
+            try:
+                super().destroy()
+            except tk.TclError:
+                pass
+            if threading.current_thread() is threading.main_thread():
+                gc.collect()
 
 else:
 
@@ -2654,98 +2331,33 @@ def create_app() -> DiffractScoutApp:
     return DiffractScoutApp()
 
 
-_GUI_DISPLAY_ERROR_MARKERS = (
-    "no display name and no $display environment variable",
-    "couldn't connect to display",
-    "could not connect to display",
-    "can't open display",
-    "cannot open display",
-    "unable to connect to display",
-)
-_GUI_TCL_RESOURCE_FILE_MARKERS = (
-    "clamtheme.tcl",
-    "scrlbar.tcl",
-    "ttk/fonts.tcl",
-    "vistatheme.tcl",
-)
-_GUI_TCL_RESOURCE_NAME_MARKERS = (
-    "init.tcl",
-    "tk.tcl",
-    "tcl_library",
-    "package tk",
-    "package ttk",
-)
-_GUI_TCL_RESOURCE_FAILURE_MARKERS = (
-    "can't find",
-    "couldn't find",
-    "cannot find",
-    "unable to find",
-    "can't read",
-    "couldn't read",
-    "cannot read",
-    "no such file",
-    "error reading",
-    "can't open",
-    "couldn't open",
-    "cannot open",
-)
-
-
 def _is_tcl_error(exc: BaseException) -> bool:
-    tcl_error = getattr(tk, "TclError", None)
-    return tcl_error is not None and isinstance(exc, tcl_error)
+    return _desktop_is_tcl_error(exc, tk_module=tk)
 
 
 def _is_gui_display_initialization_error(exc: BaseException) -> bool:
-    if not _is_tcl_error(exc):
-        return False
-    message = str(exc).casefold()
-    return any(marker in message for marker in _GUI_DISPLAY_ERROR_MARKERS)
+    return _desktop_is_gui_display_error(exc, tk_module=tk)
 
 
 def _is_tcl_resource_initialization_error(exc: BaseException) -> bool:
-    if not _is_tcl_error(exc):
-        return False
-    message = str(exc).casefold().replace("\\", "/")
-    has_resource_file = any(marker in message for marker in _GUI_TCL_RESOURCE_FILE_MARKERS)
-    has_resource_name = any(marker in message for marker in _GUI_TCL_RESOURCE_NAME_MARKERS)
-    has_resource_failure = any(marker in message for marker in _GUI_TCL_RESOURCE_FAILURE_MARKERS)
-    return (has_resource_file or has_resource_name) and has_resource_failure
+    return _desktop_is_tcl_resource_error(exc, tk_module=tk)
 
 
 def _is_known_gui_startup_tcl_error(exc: BaseException) -> bool:
-    return _is_gui_display_initialization_error(exc) or _is_tcl_resource_initialization_error(exc)
+    return _desktop_is_known_startup_error(exc, tk_module=tk)
 
 
 def _print_startup_error(exc: BaseException) -> None:
-    if _is_gui_display_initialization_error(exc):
-        guidance = "Ensure Python has Tk support and a graphical display is available."
-    elif _is_tcl_resource_initialization_error(exc):
-        guidance = "Install or repair Python's Tcl/Tk runtime and its .tcl resource files."
-    else:
-        guidance = "Install Python with Tk support and ensure a graphical display is available."
-    print(
-        "ERROR: Could not start the DiffractScout GUI: "
-        f"{exc}\n" + guidance,
-        file=sys.stderr,
-    )
+    _desktop_print_startup_error(exc, tk_module=tk)
 
 
 def main() -> int:
-    try:
-        app = create_app()
-    except RuntimeError as exc:
-        if str(exc) != "Tkinter is unavailable in this Python installation.":
-            raise
-        _print_startup_error(exc)
-        return 2
-    except Exception as exc:
-        if not _is_known_gui_startup_tcl_error(exc):
-            raise
-        _print_startup_error(exc)
-        return 2
-    app.mainloop()  # type: ignore[attr-defined]
-    return 0
+    return run_gui_main(
+        app_factory=create_app,
+        error_handler=_is_known_gui_startup_tcl_error,
+        printer=_print_startup_error,
+        tk_module=tk,
+    )
 
 
 if __name__ == "__main__":

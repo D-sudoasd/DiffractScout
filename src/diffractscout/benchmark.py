@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 import json
 import math
-from pathlib import Path, PurePosixPath
-from pathlib import PureWindowsPath
+from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Iterable
@@ -24,13 +23,17 @@ import numpy as np
 from .diffraction import simulate_powder_pattern
 from .elasticity import validate_elastic_tensor, young_modulus_hkl_normal_GPa
 from .models import AnalysisSettings, ReflectionRecord
-from .pipeline import _TargetState, _capture_target_state, _commit_staging_output
+from .storage.safety import (
+    is_reparse_point as _is_reparse_point,  # noqa: F401
+    reject_reparse_components as _reject_reparse_components,
+    safe_relative_manifest_parts as _safe_manifest_parts,
+)
+from .storage.transactions import _TargetState, _capture_target_state, _commit_staging_output
 from .structure import load_structure
 from .utils import package_versions, runtime_environment, sha256_file, utc_now_iso, write_json
 
 BENCHMARK_SCHEMA = "diffractscout_analytic_benchmark_v1"
 BENCHMARK_MANIFEST_SCHEMA = "diffractscout_benchmark_manifest_v1"
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
 @dataclass(frozen=True)
@@ -42,60 +45,6 @@ class BenchmarkCheck:
     expected: Any
     tolerance: str = "exact"
     note: str = ""
-
-
-def _is_reparse_point(path: Path) -> bool:
-    """Python-3.10-compatible symlink/junction/reparse-point check."""
-
-    try:
-        stat_result = path.stat(follow_symlinks=False)
-    except (OSError, TypeError):
-        try:
-            stat_result = path.lstat()
-        except OSError:
-            return path.is_symlink()
-    return path.is_symlink() or bool(
-        getattr(stat_result, "st_file_attributes", 0)
-        & _FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
-def _reject_reparse_components(path: Path, *, label: str) -> None:
-    absolute = Path(str(path.absolute()))
-    components: list[Path] = []
-    current = absolute
-    while True:
-        components.append(current)
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    for component in reversed(components):
-        if component.exists() or component.is_symlink():
-            if _is_reparse_point(component):
-                raise FileExistsError(
-                    f"Refusing to use a symbolic-link or Windows reparse-point {label}: {component}"
-                )
-
-
-def _safe_manifest_parts(raw_path: object) -> tuple[str, ...] | None:
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        return None
-    text = raw_path.strip()
-    normalized = text.replace("\\", "/")
-    posix = PurePosixPath(normalized)
-    windows = PureWindowsPath(text)
-    if (
-        posix.is_absolute()
-        or windows.is_absolute()
-        or bool(windows.drive)
-        or bool(windows.root)
-    ):
-        return None
-    parts = posix.parts
-    if not parts or any(part in {"..", ".", ""} for part in parts):
-        return None
-    return tuple(parts)
 
 
 def _hkl_key(hkl: Iterable[int]) -> str:
@@ -641,7 +590,7 @@ def run_reference_benchmarks(
             staging,
             expected_state=expected_target_state,
         )
-    except Exception:
+    except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     payload["output_dir"] = str(target)

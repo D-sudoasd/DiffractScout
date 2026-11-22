@@ -254,7 +254,7 @@ def test_provider_artifacts_are_copied_and_rebound_into_committed_bundle(
 def test_provider_artifact_copy_cleans_partial_file_on_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source = tmp_path / "source.cif"
     source.write_bytes(b"complete CIF payload")
@@ -264,7 +264,7 @@ def test_provider_artifact_copy_cleans_partial_file_on_failure(
         Path(target).write_bytes(b"partial")
         raise OSError("simulated copy failure")
 
-    monkeypatch.setattr(pipeline.shutil, "copy2", partial_copy)
+    monkeypatch.setattr(staging.shutil, "copy2", partial_copy)
     with pytest.raises(OSError, match="simulated copy failure"):
         _copy_provider_artifact(
             source,

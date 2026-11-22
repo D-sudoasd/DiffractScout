@@ -35,13 +35,17 @@ def _owned_published_output(target: Path, root: Path, request_hash: str) -> bool
 
 
 def execute(root: Path, *, provider=None, api_key=None, expected_attempt=None) -> dict:
-    try:
-        with file_lock(root / "worker.lock"):
-            if expected_attempt is not None and read_json(root / "state.json")["attempt"] != expected_attempt:
+    for retry in range(10):
+        try:
+            with file_lock(root / "worker.lock"):
+                if expected_attempt is not None and read_json(root / "state.json")["attempt"] != expected_attempt:
+                    return read_json(root / "state.json")
+                return _execute_locked(root, provider=provider, api_key=api_key)
+        except BlockingIOError:
+            if retry == 9:
                 return read_json(root / "state.json")
-            return _execute_locked(root, provider=provider, api_key=api_key)
-    except BlockingIOError:
-        return read_json(root / "state.json")
+            time.sleep(0.025)
+    return read_json(root / "state.json")
 
 
 def _execute_locked(root: Path, *, provider=None, api_key=None) -> dict:

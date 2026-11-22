@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..pipeline import _copy_local_input, _copy_local_snapshot, _lookup_elastic_override, collect_cif_paths
+from ..pipeline import collect_cif_paths
+from ..storage.staging import (
+    _copy_local_input,
+    _copy_local_snapshot,
+    _lookup_elastic_override,
+)
 from ..utils import sha256_file, to_jsonable, write_json
 from .checkpoints import publish_checkpoint, tensor_from_dict, verify_checkpoint
 from .contracts import WorkflowRequest
@@ -19,12 +24,13 @@ def snapshot_request(root: Path, request: WorkflowRequest) -> WorkflowRequest:
             inputs_dir.mkdir()
             overrides = {key: tensor_from_dict(value) for key, value in request.elastic_overrides.items()}
             for source in collect_cif_paths(request.inputs, recursive=request.execution["recursive"]) if request.inputs else []:
+                override = _lookup_elastic_override(source, overrides) if overrides else None
                 copied, tensor = _copy_local_input(
                     source, inputs_dir, include_elasticity=request.analysis["include_elasticity"],
-                    elastic_override=_lookup_elastic_override(source, overrides) if overrides else None)
+                    elastic_override=override)
                 relative = copied.relative_to(directory).as_posix()
                 mapping["inputs"].append(relative)
-                if tensor is not None and overrides:
+                if tensor is not None and override is not None:
                     payload = to_jsonable(tensor)
                     if tensor.raw_payload_path:
                         payload["raw_payload_path"] = tensor.raw_payload_path.relative_to(directory).as_posix()

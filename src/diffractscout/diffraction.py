@@ -358,7 +358,8 @@ def _first_nonzero_positive(hkl: tuple[int, int, int]) -> tuple[int, int, int]:
 
 
 def canonical_hkl_family(space_group: gemmi.SpaceGroup, hkl: Iterable[int]) -> tuple[tuple[int, int, int], int]:
-    equivalents = {_first_nonzero_positive(item) for item in _equivalent_hkls(space_group, hkl)}
+    raw_equivalents = _equivalent_hkls(space_group, hkl)
+    equivalents = {_first_nonzero_positive(item) for item in raw_equivalents}
 
     def key(item: tuple[int, int, int]) -> tuple[int, int, int, int, int, int, int]:
         # Prefer non-negative, conventional-looking representatives with large leading indices.
@@ -373,7 +374,7 @@ def canonical_hkl_family(space_group: gemmi.SpaceGroup, hkl: Iterable[int]) -> t
         )
 
     representative = min(equivalents, key=key)
-    return representative, len(_equivalent_hkls(space_group, hkl))
+    return representative, len(raw_equivalents)
 
 
 def _lp_factor(theta_rad: float) -> float | None:
@@ -630,20 +631,25 @@ def simulate_powder_pattern(
 
     # Mark coincident families that share the same peak position within 1e-8 deg.
     if reflections:
-        groups: dict[float, list[int]] = {}
-        for index, item in enumerate(reflections):
-            key = round(item.two_theta_deg, 8)
-            groups.setdefault(key, []).append(index)
-        for indices in groups.values():
-            count = len(indices)
-            if count <= 1:
-                continue
-            for index in indices:
-                reflections[index] = replace(
-                    reflections[index],
-                    is_multi_family_peak=True,
-                    coincident_hkl_family_count=count,
-                )
+        group_start = 0
+        while group_start < len(reflections):
+            group_end = group_start + 1
+            while (
+                group_end < len(reflections)
+                and reflections[group_end].two_theta_deg
+                - reflections[group_start].two_theta_deg
+                <= 1e-8
+            ):
+                group_end += 1
+            count = group_end - group_start
+            if count > 1:
+                for index in range(group_start, group_end):
+                    reflections[index] = replace(
+                        reflections[index],
+                        is_multi_family_peak=True,
+                        coincident_hkl_family_count=count,
+                    )
+            group_start = group_end
 
     finite_intensities = [item.intensity_with_lp for item in reflections if np.isfinite(item.intensity_with_lp)]
     maximum = max(finite_intensities) if finite_intensities else 0.0
@@ -686,6 +692,13 @@ def simulate_powder_pattern(
     ]
 
     grid = settings.two_theta_min_deg + np.arange(point_count, dtype=float) * settings.step_deg
+    if (
+        grid.size
+        and grid[-1] > settings.two_theta_max_deg
+        and abs(float(grid[-1]) - settings.two_theta_max_deg)
+        <= 1e-12 * max(1.0, abs(settings.two_theta_max_deg))
+    ):
+        grid[-1] = float(settings.two_theta_max_deg)
     # Do not use a half-step tolerance here: it can emit samples above the
     # user-requested upper bound when the span is not an integer number of
     # steps.

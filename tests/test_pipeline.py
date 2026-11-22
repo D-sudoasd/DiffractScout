@@ -663,7 +663,7 @@ def test_rollback_diagnostic_preserves_primary_exception_without_add_note(
 def test_rollback_restore_uses_atomic_no_replace_when_target_reappears(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     backup = tmp_path / "restore-backup"
     backup.mkdir()
@@ -676,7 +676,7 @@ def test_rollback_restore_uses_atomic_no_replace_when_target_reappears(
         (destination / "external.txt").write_text("keep", encoding="utf-8")
         raise FileExistsError("target appeared during restore")
 
-    monkeypatch.setattr(pipeline, "_rename_directory_noreplace", race)
+    monkeypatch.setattr(transactions, "_rename_directory_noreplace", race)
     warning_sink: list[str] = []
     with pytest.warns(RuntimeWarning, match="Could not restore isolated backup"):
         _attempt_restore_backup(backup, target, warning_sink=warning_sink)
@@ -709,7 +709,7 @@ def test_target_state_survives_same_filesystem_directory_rename(
 def test_stale_lock_recovery_and_live_lock_protection(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "locked-target"
     lock = _lock_path_for(target)
@@ -717,19 +717,19 @@ def test_stale_lock_recovery_and_live_lock_protection(
         json.dumps(
             {
                 "version": 1,
-                "host": pipeline._lock_host(),
+                "host": transactions._lock_host(),
                 "pid": 424242,
                 "created_at": 1.0,
             }
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(pipeline, "_process_is_alive", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(transactions, "_process_is_alive", lambda pid: pid == os.getpid())
 
     acquired = _acquire_transaction_lock(target)
     metadata = json.loads(acquired.read_text(encoding="utf-8"))
     assert metadata["pid"] == os.getpid()
-    assert metadata["host"] == pipeline._lock_host()
+    assert metadata["host"] == transactions._lock_host()
     _release_transaction_lock(acquired)
     assert not lock.exists()
 
@@ -737,7 +737,7 @@ def test_stale_lock_recovery_and_live_lock_protection(
         json.dumps(
             {
                 "version": 1,
-                "host": pipeline._lock_host(),
+                "host": transactions._lock_host(),
                 "pid": os.getpid(),
                 "created_at": 1.0,
             }
@@ -752,26 +752,26 @@ def test_stale_lock_recovery_and_live_lock_protection(
 def test_stale_lock_restore_never_replaces_live_lock_after_vacancy_check(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "stale-restore-race-target"
     lock = _lock_path_for(target)
     stale_payload = {
         "version": 1,
-        "host": pipeline._lock_host(),
+        "host": transactions._lock_host(),
         "pid": 424242,
         "created_at": 1.0,
     }
     live_payload = {
         "version": 1,
-        "host": pipeline._lock_host(),
+        "host": transactions._lock_host(),
         "pid": os.getpid(),
         "created_at": 2.0,
     }
     stale_raw = (json.dumps(stale_payload, sort_keys=True) + "\n").encode()
     live_raw = (json.dumps(live_payload, sort_keys=True) + "\n").encode()
     lock.write_bytes(stale_raw)
-    monkeypatch.setattr(pipeline, "_process_is_alive", lambda _pid: False)
+    monkeypatch.setattr(transactions, "_process_is_alive", lambda _pid: False)
 
     original_read_bytes = Path.read_bytes
     changed_read = False
@@ -786,7 +786,7 @@ def test_stale_lock_restore_never_replaces_live_lock_after_vacancy_check(
 
     monkeypatch.setattr(Path, "read_bytes", report_changed_quarantine)
 
-    original_exists = pipeline._path_exists
+    original_exists = transactions._path_exists
     vacancy_checked = False
 
     def observe_vacancy(path: Path) -> bool:
@@ -796,10 +796,10 @@ def test_stale_lock_restore_never_replaces_live_lock_after_vacancy_check(
             vacancy_checked = True
         return result
 
-    monkeypatch.setattr(pipeline, "_path_exists", observe_vacancy)
+    monkeypatch.setattr(transactions, "_path_exists", observe_vacancy)
 
     original_replace = Path.replace
-    original_link = pipeline.os.link
+    original_link = transactions.os.link
     live_created = False
 
     def create_live_lock() -> None:
@@ -823,12 +823,12 @@ def test_stale_lock_restore_never_replaces_live_lock_after_vacancy_check(
         return original_link(source, destination)
 
     monkeypatch.setattr(Path, "replace", race_on_replace)
-    monkeypatch.setattr(pipeline.os, "link", race_on_link)
+    monkeypatch.setattr(transactions.os, "link", race_on_link)
     warning_sink: list[str] = []
 
     with pytest.warns(RuntimeWarning, match="appeared while restoring"):
         with pytest.raises(FileExistsError, match="changed while being isolated"):
-            pipeline._recover_stale_transaction_lock(lock, warning_sink)
+            transactions._recover_stale_transaction_lock(lock, warning_sink)
 
     assert lock.read_bytes() == live_raw
     quarantines = sorted(tmp_path.glob(f"{lock.name}.stale-*"))
@@ -840,22 +840,22 @@ def test_stale_lock_restore_never_replaces_live_lock_after_vacancy_check(
 def test_lock_snapshot_identity_is_rename_stable_and_replacement_sensitive(
     tmp_path: Path,
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     lock = tmp_path / "identity-lock"
     lock.write_bytes(b"original-lock")
-    original_raw, original_identity = pipeline._lock_snapshot(lock)
+    original_raw, original_identity = transactions._lock_snapshot(lock)
 
     renamed = tmp_path / "identity-lock-renamed"
     lock.replace(renamed)
-    renamed_raw, renamed_identity = pipeline._lock_snapshot(renamed)
+    renamed_raw, renamed_identity = transactions._lock_snapshot(renamed)
     assert renamed_raw == original_raw
     assert renamed_identity == original_identity
 
     replacement = tmp_path / "identity-lock-replacement"
     replacement.write_bytes(b"replaced-lock")
     replacement.replace(renamed)
-    replaced_raw, replaced_identity = pipeline._lock_snapshot(renamed)
+    replaced_raw, replaced_identity = transactions._lock_snapshot(renamed)
     assert replaced_raw != original_raw
     if original_identity[:2] != (0, 0):
         assert replaced_identity != original_identity
@@ -864,7 +864,7 @@ def test_lock_snapshot_identity_is_rename_stable_and_replacement_sensitive(
 def test_lock_release_preserves_replacement_after_metadata_read(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "release-race-target"
     lock = _lock_path_for(target)
@@ -872,7 +872,7 @@ def test_lock_release_preserves_replacement_after_metadata_read(
         json.dumps(
             {
                 "version": 1,
-                "host": pipeline._lock_host(),
+                "host": transactions._lock_host(),
                 "pid": os.getpid(),
                 "created_at": 1.0,
             }
@@ -880,7 +880,7 @@ def test_lock_release_preserves_replacement_after_metadata_read(
         encoding="utf-8",
     )
     replacement = tmp_path / "replacement-lock"
-    original_read = pipeline._read_lock_metadata
+    original_read = transactions._read_lock_metadata
 
     def read_then_replace(path: Path) -> dict[str, object]:
         metadata = original_read(path)
@@ -888,7 +888,7 @@ def test_lock_release_preserves_replacement_after_metadata_read(
             json.dumps(
                 {
                     "version": 1,
-                    "host": pipeline._lock_host(),
+                    "host": transactions._lock_host(),
                     "pid": os.getpid(),
                     "created_at": 2.0,
                 }
@@ -898,7 +898,7 @@ def test_lock_release_preserves_replacement_after_metadata_read(
         replacement.replace(path)
         return metadata
 
-    monkeypatch.setattr(pipeline, "_read_lock_metadata", read_then_replace)
+    monkeypatch.setattr(transactions, "_read_lock_metadata", read_then_replace)
     warning_sink: list[str] = []
     with pytest.warns(RuntimeWarning, match="changed during release"):
         _release_transaction_lock(lock, warning_sink=warning_sink)
@@ -911,7 +911,7 @@ def test_lock_release_preserves_replacement_after_metadata_read(
 def test_lock_release_preserves_replacement_after_final_snapshot(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "release-final-race-target"
     lock = _lock_path_for(target)
@@ -919,7 +919,7 @@ def test_lock_release_preserves_replacement_after_final_snapshot(
         json.dumps(
             {
                 "version": 1,
-                "host": pipeline._lock_host(),
+                "host": transactions._lock_host(),
                 "pid": os.getpid(),
                 "created_at": 1.0,
             }
@@ -927,7 +927,7 @@ def test_lock_release_preserves_replacement_after_final_snapshot(
         encoding="utf-8",
     )
     replacement = tmp_path / "replacement-final-lock"
-    original_snapshot = pipeline._lock_snapshot
+    original_snapshot = transactions._lock_snapshot
     snapshot_calls = 0
 
     def snapshot_then_replace(path: Path) -> tuple[bytes, tuple[int, int, int]]:
@@ -939,7 +939,7 @@ def test_lock_release_preserves_replacement_after_final_snapshot(
                 json.dumps(
                     {
                         "version": 1,
-                        "host": pipeline._lock_host(),
+                        "host": transactions._lock_host(),
                         "pid": os.getpid(),
                         "created_at": 3.0,
                     }
@@ -949,7 +949,7 @@ def test_lock_release_preserves_replacement_after_final_snapshot(
             replacement.replace(path)
         return snapshot
 
-    monkeypatch.setattr(pipeline, "_lock_snapshot", snapshot_then_replace)
+    monkeypatch.setattr(transactions, "_lock_snapshot", snapshot_then_replace)
     warning_sink: list[str] = []
     with pytest.warns(RuntimeWarning, match="changed while being isolated"):
         _release_transaction_lock(lock, warning_sink=warning_sink)
@@ -963,7 +963,7 @@ def test_lock_release_preserves_replacement_after_final_snapshot(
 def test_lock_cleanup_failure_does_not_mask_success_or_primary_error(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     output = tmp_path / "cleanup-success"
     staging = tmp_path / "success-staging"
@@ -972,7 +972,7 @@ def test_lock_cleanup_failure_does_not_mask_success_or_primary_error(
     def fail_release(*_args, **_kwargs) -> None:
         raise PermissionError("simulated lock cleanup failure")
 
-    monkeypatch.setattr(pipeline, "_release_transaction_lock", fail_release)
+    monkeypatch.setattr(transactions, "_release_transaction_lock", fail_release)
     with pytest.warns(RuntimeWarning, match="lock cleanup"):
         _commit_staging_output(output, staging, expected_state=_TargetState(False))
     assert output.is_dir()
@@ -986,7 +986,7 @@ def test_lock_cleanup_failure_does_not_mask_success_or_primary_error(
             raise RuntimeError("primary publish failure")
         raise AssertionError("unexpected publication source")
 
-    monkeypatch.setattr(pipeline, "_rename_directory_noreplace", fail_staging_rename)
+    monkeypatch.setattr(transactions, "_rename_directory_noreplace", fail_staging_rename)
     with pytest.raises(RuntimeError, match="primary publish failure"):
         _commit_staging_output(
             primary_output,
@@ -999,7 +999,7 @@ def test_lock_cleanup_failure_does_not_mask_success_or_primary_error(
 def test_publication_primitive_target_race_preserves_external_target_and_backup(
     demo_inputs: Path, tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     output = tmp_path / "publication-race"
     analyze_cifs([demo_inputs], output, include_excel=False)
@@ -1012,7 +1012,7 @@ def test_publication_primitive_target_race_preserves_external_target_and_backup(
         target.mkdir()
         raise FileExistsError(errno.EEXIST, "target appeared at publication")
 
-    monkeypatch.setattr(pipeline, "_rename_directory_noreplace", publish_then_occupy)
+    monkeypatch.setattr(transactions, "_rename_directory_noreplace", publish_then_occupy)
     with pytest.raises(FileExistsError, match="target appeared"):
         _commit_staging_output(
             output,
@@ -1031,13 +1031,13 @@ def test_publication_primitive_target_race_preserves_external_target_and_backup(
 def test_windows_publication_normalizes_existing_error(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     error = OSError(5, "access denied")
     error.winerror = 183  # type: ignore[attr-defined]
-    monkeypatch.setattr(pipeline.os, "rename", lambda *_args: (_ for _ in ()).throw(error))
+    monkeypatch.setattr(transactions.os, "rename", lambda *_args: (_ for _ in ()).throw(error))
     with pytest.raises(FileExistsError):
-        pipeline._rename_directory_noreplace_windows(
+        transactions._rename_directory_noreplace_windows(
             tmp_path / "staging", tmp_path / "target"
         )
 
@@ -1045,7 +1045,7 @@ def test_windows_publication_normalizes_existing_error(
 def test_linux_publication_uses_renameat2_and_normalizes_errno(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     class FakeRenameat2:
         argtypes = None
@@ -1058,27 +1058,27 @@ def test_linux_publication_uses_renameat2_and_normalizes_errno(
     class FakeLibc:
         renameat2 = FakeRenameat2()
 
-    monkeypatch.setattr(pipeline.ctypes, "CDLL", lambda *_args, **_kwargs: FakeLibc())
+    monkeypatch.setattr(transactions.ctypes, "CDLL", lambda *_args, **_kwargs: FakeLibc())
     with pytest.raises(FileExistsError):
-        pipeline._rename_directory_noreplace_linux(
+        transactions._rename_directory_noreplace_linux(
             tmp_path / "staging", tmp_path / "target"
         )
-    assert FakeLibc.renameat2.argtypes[-1] is pipeline.ctypes.c_uint
-    assert FakeLibc.renameat2.restype is pipeline.ctypes.c_int
+    assert FakeLibc.renameat2.argtypes[-1] is transactions.ctypes.c_uint
+    assert FakeLibc.renameat2.restype is transactions.ctypes.c_int
 
 
 def test_linux_publication_fails_closed_without_libc_primitive(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     class MissingLibc:
         def __getattr__(self, _name: str) -> object:
             raise AttributeError("missing primitive")
 
-    monkeypatch.setattr(pipeline.ctypes, "CDLL", lambda *_args, **_kwargs: MissingLibc())
+    monkeypatch.setattr(transactions.ctypes, "CDLL", lambda *_args, **_kwargs: MissingLibc())
     with pytest.raises(OSError, match="refusing a racy publication"):
-        pipeline._rename_directory_noreplace_linux(
+        transactions._rename_directory_noreplace_linux(
             tmp_path / "staging", tmp_path / "target"
         )
 
@@ -1086,7 +1086,7 @@ def test_linux_publication_fails_closed_without_libc_primitive(
 def test_macos_publication_uses_renamex_np_exclusive_flag(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     class FakeRenamex:
         argtypes = None
@@ -1101,9 +1101,9 @@ def test_macos_publication_uses_renamex_np_exclusive_flag(
     class FakeLibc:
         renamex_np = FakeRenamex()
 
-    monkeypatch.setattr(pipeline.ctypes, "CDLL", lambda *_args, **_kwargs: FakeLibc())
+    monkeypatch.setattr(transactions.ctypes, "CDLL", lambda *_args, **_kwargs: FakeLibc())
     with pytest.raises(FileExistsError):
-        pipeline._rename_directory_noreplace_macos(
+        transactions._rename_directory_noreplace_macos(
             tmp_path / "staging", tmp_path / "target"
         )
     assert FakeLibc.renamex_np.flags == 0x00000004
@@ -1112,12 +1112,12 @@ def test_macos_publication_uses_renamex_np_exclusive_flag(
 def test_unsupported_posix_publication_fails_closed(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
-    monkeypatch.setattr(pipeline.os, "name", "posix")
-    monkeypatch.setattr(pipeline.sys, "platform", "freebsd")
+    monkeypatch.setattr(transactions.os, "name", "posix")
+    monkeypatch.setattr(transactions.sys, "platform", "freebsd")
     with pytest.raises(OSError, match="refusing a racy rename"):
-        pipeline._rename_directory_noreplace(
+        transactions._rename_directory_noreplace(
             tmp_path / "staging", tmp_path / "target"
         )
 
@@ -1125,18 +1125,18 @@ def test_unsupported_posix_publication_fails_closed(
 def test_provider_copy_falls_back_without_hardlink(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source = tmp_path / "source.cif"
     source.write_bytes(b"complete provider artifact")
     destination = tmp_path / "inputs"
-    original_link = pipeline.os.link
+    original_link = staging.os.link
 
     def no_hardlink(*_args, **_kwargs) -> None:
         raise OSError(errno.EOPNOTSUPP, "hardlinks unavailable")
 
-    monkeypatch.setattr(pipeline.os, "link", no_hardlink)
-    published = pipeline._copy_provider_artifact(
+    monkeypatch.setattr(staging.os, "link", no_hardlink)
+    published = staging._copy_provider_artifact(
         source,
         destination,
         preferred_name="source.cif",
@@ -1145,13 +1145,13 @@ def test_provider_copy_falls_back_without_hardlink(
 
     assert published.read_bytes() == source.read_bytes()
     assert not list(destination.glob("*.tmp"))
-    monkeypatch.setattr(pipeline.os, "link", original_link)
+    monkeypatch.setattr(staging.os, "link", original_link)
 
 
 def test_dangling_probe_is_not_captured_as_vacant_and_commit_rejects_reparse(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     class DanglingProbe:
         def stat(self, *, follow_symlinks: bool = True) -> object:
@@ -1170,7 +1170,7 @@ def test_dangling_probe_is_not_captured_as_vacant_and_commit_rejects_reparse(
         def is_symlink() -> bool:
             return True
 
-    captured = pipeline._capture_target_state(DanglingProbe())  # type: ignore[arg-type]
+    captured = transactions._capture_target_state(DanglingProbe())  # type: ignore[arg-type]
     assert captured.exists is True
     assert captured.reparse is True
 
@@ -1178,7 +1178,7 @@ def test_dangling_probe_is_not_captured_as_vacant_and_commit_rejects_reparse(
     staging = tmp_path / "reparse-staging"
     staging.mkdir()
     monkeypatch.setattr(
-        pipeline,
+        transactions,
         "_capture_target_state",
         lambda _path: _TargetState(exists=True, reparse=True),
     )
@@ -1189,11 +1189,11 @@ def test_dangling_probe_is_not_captured_as_vacant_and_commit_rejects_reparse(
 def test_local_cif_copy_fails_closed_when_source_mutates(
     demo_inputs: Path, tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source = demo_inputs / "synthetic_fcc_al.cif"
     destination = tmp_path / "staged-inputs"
-    original_copy = pipeline.shutil.copy2
+    original_copy = staging.shutil.copy2
 
     def copy_then_mutate(source_path: str | Path, target: str | Path, **kwargs) -> Path:
         result = original_copy(source_path, target, **kwargs)
@@ -1201,7 +1201,7 @@ def test_local_cif_copy_fails_closed_when_source_mutates(
             source.write_bytes(source.read_bytes() + b"\n# source changed\n")
         return result
 
-    monkeypatch.setattr(pipeline.shutil, "copy2", copy_then_mutate)
+    monkeypatch.setattr(staging.shutil, "copy2", copy_then_mutate)
     with pytest.raises(RuntimeError, match="source changed"):
         _copy_local_input(source, destination, include_elasticity=False)
     assert not list(destination.glob("*.cif"))
@@ -1211,12 +1211,12 @@ def test_local_cif_copy_fails_closed_when_source_mutates(
 def test_local_elasticity_tensor_comes_from_verified_sidecar_snapshot(
     demo_inputs: Path, tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source = demo_inputs / "synthetic_fcc_al.cif"
     sidecar = demo_inputs / "synthetic_fcc_al_elasticity.json"
     destination = tmp_path / "staged-inputs"
-    original_copy = pipeline._copy_local_snapshot
+    original_copy = staging._copy_local_snapshot
     original_payload = sidecar.read_text(encoding="utf-8")
     expected_value = json.loads(original_payload)["stiffness_GPa"][0][0]
     changed_payload = original_payload.replace(str(expected_value), "999.0", 1)
@@ -1227,7 +1227,7 @@ def test_local_elasticity_tensor_comes_from_verified_sidecar_snapshot(
             sidecar.write_text(changed_payload, encoding="utf-8")
         return result
 
-    monkeypatch.setattr(pipeline, "_copy_local_snapshot", copy_then_mutate)
+    monkeypatch.setattr(staging, "_copy_local_snapshot", copy_then_mutate)
     staged_cif, tensor = _copy_local_input(
         source,
         destination,
@@ -1244,12 +1244,12 @@ def test_local_elasticity_tensor_comes_from_verified_sidecar_snapshot(
 def test_local_elasticity_sidecar_mutation_fails_closed(
     demo_inputs: Path, tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source = demo_inputs / "synthetic_fcc_al.cif"
     sidecar = demo_inputs / "synthetic_fcc_al_elasticity.json"
     destination = tmp_path / "staged-inputs"
-    original_copy2 = pipeline.shutil.copy2
+    original_copy2 = staging.shutil.copy2
 
     def copy_then_mutate(source_path: str | Path, target: str | Path, **kwargs: object) -> Path:
         result = original_copy2(source_path, target, **kwargs)
@@ -1257,7 +1257,7 @@ def test_local_elasticity_sidecar_mutation_fails_closed(
             sidecar.write_text(sidecar.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         return result
 
-    monkeypatch.setattr(pipeline.shutil, "copy2", copy_then_mutate)
+    monkeypatch.setattr(staging.shutil, "copy2", copy_then_mutate)
     with pytest.raises(RuntimeError, match="source changed"):
         _copy_local_input(source, destination, include_elasticity=True)
     assert not list(destination.glob("*.cif"))
@@ -1268,7 +1268,7 @@ def test_local_elasticity_sidecar_mutation_fails_closed(
 def test_provider_normalization_ignores_post_snapshot_source_mutation(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.staging as staging
 
     source_dir = tmp_path / "provider-source"
     source_dir.mkdir()
@@ -1288,7 +1288,7 @@ def test_provider_normalization_ignores_post_snapshot_source_mutation(
         elasticity_path=source_sidecar,
     )
     destination = tmp_path / "inputs"
-    original_copy = pipeline._copy_provider_artifact
+    original_copy = staging._copy_provider_artifact
 
     def copy_then_mutate(source: str | Path, *args: object, **kwargs: object) -> Path:
         result = original_copy(source, *args, **kwargs)
@@ -1300,7 +1300,7 @@ def test_provider_normalization_ignores_post_snapshot_source_mutation(
             source_sidecar.write_text(json.dumps(changed), encoding="utf-8")
         return result
 
-    monkeypatch.setattr(pipeline, "_copy_provider_artifact", copy_then_mutate)
+    monkeypatch.setattr(staging, "_copy_provider_artifact", copy_then_mutate)
     normalized, diagnostics = _normalize_download_artifacts(
         [item],
         destination,

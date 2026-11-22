@@ -872,3 +872,58 @@ def test_elastic_override_replaces_sidecar(demo_inputs: Path, tmp_path: Path) ->
     assert tensor is not None
     assert tensor.stiffness_GPa[0, 0] == pytest.approx(250.0)
     assert tensor.source_provider == "user_input"
+
+
+def test_merge_settings_overrides_source_preset_overrides_energy_mode() -> None:
+    from diffractscout.diffraction import resolve_wavelength
+
+    baseline = AnalysisSettings(input_mode="energy", energy_keV=20.0)
+    merged = quick_export_module._merge_settings_overrides(
+        baseline, {"source_preset": "Co Ka"}
+    )
+    assert merged.input_mode == "source"
+    assert merged.source_preset == "Co Ka"
+    assert merged.energy_keV is None
+    assert merged.wavelength_A is None
+    assert resolve_wavelength(merged)[0] == pytest.approx(1.78897, abs=1e-4)
+
+
+def test_copy_excel_atomic_einval_fallback_creates_missing_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    source = tmp_path / "source.xlsx"
+    source.write_bytes(b"excel-payload")
+    target = tmp_path / "nested" / "subdir" / "out.xlsx"
+
+    def raise_einval(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EINVAL, "hardlink unsupported")
+
+    monkeypatch.setattr(quick_export_module.os, "link", raise_einval)
+    _copy_excel_atomic(source, target, overwrite=False)
+    assert target.read_bytes() == b"excel-payload"
+
+
+def test_copy_excel_atomic_fallback_detects_target_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    source = tmp_path / "source.xlsx"
+    source.write_bytes(b"excel-payload")
+    target = tmp_path / "out.xlsx"
+
+    def raise_einval(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EINVAL, "hardlink unsupported")
+
+    identities = iter([(100, 1), (200, 2), (200, 2)])
+    monkeypatch.setattr(quick_export_module.os, "link", raise_einval)
+    monkeypatch.setattr(
+        quick_export_module,
+        "_file_identity",
+        lambda _stat: next(identities),
+    )
+    with pytest.raises(FileExistsError, match="changed during fallback publication"):
+        _copy_excel_atomic(source, target, overwrite=False)
+    assert target.exists()

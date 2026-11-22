@@ -12,7 +12,11 @@ from typing import Any
 import numpy as np
 
 from ..models import ElasticTensor, PhaseAnalysis, ReflectionRecord, StructureRecord
-from ..pipeline import _reject_reparse_components, _rename_directory_noreplace
+from ..storage.safety import (
+    reject_reparse_components as _reject_reparse_components,
+    safe_relative_manifest_parts,
+)
+from ..storage.transactions import _rename_directory_noreplace
 from ..utils import package_versions, sha256_file, to_jsonable, write_json
 from .store import read_json
 
@@ -28,10 +32,13 @@ def environment() -> dict[str, Any]:
     # consume a prior numerical checkpoint under the same package version.
     package = Path(__file__).resolve().parents[1]
     names = {"diffraction.py", "structure.py", "elasticity.py", "elasticity_input.py", "models.py",
-             "phase_cif.py", "cif_quality.py", "initial_cifs.py", "selection.py", "composition.py", "pipeline.py"}
+             "phase_cif.py", "cif_quality.py", "initial_cifs.py", "selection.py", "composition.py",
+             "pipeline.py", "presets.py"}
     sources = {p.relative_to(package).as_posix(): sha256_file(p)
                for p in sorted(package.rglob("*.py"))
-               if (p.parent == package and p.name in names) or p.parent.name in {"workflow", "providers"}}
+               if (p.parent == package and p.name in names)
+               or (len(p.relative_to(package).parts) >= 2
+                   and p.relative_to(package).parts[0] in {"workflow", "providers", "storage", "plotting"})}
     source_digest = sha256_file(os.sys.executable) if getattr(os.sys, "frozen", False) else fingerprint(sources)
     return {"versions": package_versions(), "source_sha256": source_digest,
             "python": os.sys.version.split()[0], "checkpoint_schema": 1}
@@ -55,11 +62,11 @@ def verify_checkpoint(directory: Path) -> None:
     seen = set()
     for entry in manifest["files"]:
         name = entry["path"]
-        relative = Path(name)
-        if relative.is_absolute() or ".." in relative.parts or name in seen or name == "checkpoint.json":
+        parts = safe_relative_manifest_parts(name)
+        if not parts or name in seen or name == "checkpoint.json":
             raise ValueError(f"Unsafe checkpoint member: {name}")
         seen.add(name)
-        path = directory / relative
+        path = directory.joinpath(*parts)
         _reject_reparse_components(path, label="checkpoint member")
         if not path.is_file() or path.stat().st_size != entry["size"] or sha256_file(path) != entry["sha256"]:
             raise ValueError(f"Checkpoint integrity failed: {path}")

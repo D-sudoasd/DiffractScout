@@ -427,7 +427,7 @@ def adapt_cif(
         _publish_new_file(temp_cif, destination_path)
         moved_cif = True
         _publish_new_file(temp_json, sidecar_path)
-    except Exception:
+    except BaseException:
         temp_cif.unlink(missing_ok=True)
         temp_json.unlink(missing_ok=True)
         if moved_cif and destination_path.is_file() and sha256_file(destination_path) == output_hash:
@@ -453,9 +453,9 @@ def adapt_cif(
 
 def _publish_new_file(temporary: Path, destination: Path) -> None:
     """Reuse the bundle's platform no-replace primitive for a derived file."""
-    from .pipeline import _rename_directory_noreplace
+    from .storage import transactions as _transactions
 
-    _rename_directory_noreplace(temporary, destination)
+    _transactions._rename_directory_noreplace(temporary, destination)
 
 
 def _symmetry_constrained_lattice(source: Path, lattice: Mapping[str, float | None]) -> tuple[dict[str, float | None], list[str]]:
@@ -472,8 +472,18 @@ def _symmetry_constrained_lattice(source: Path, lattice: Mapping[str, float | No
             axes = ("a", "b", "c")
         elif 75 <= number <= 142 or 168 <= number <= 194:
             axes = ("a", "b")
-        elif 143 <= number <= 167 and abs(small.cell.gamma - 120) < 1e-5:
-            axes = ("a", "b")
+        elif 143 <= number <= 167:
+            rhombohedral_cell = (
+                abs(small.cell.a - small.cell.b) < 1e-4
+                and abs(small.cell.b - small.cell.c) < 1e-4
+                and abs(small.cell.alpha - small.cell.beta) < 1e-4
+                and abs(small.cell.beta - small.cell.gamma) < 1e-4
+                and abs(small.cell.gamma - 120) > 1e-2
+            )
+            if group.ext == "R" or rhombohedral_cell:
+                axes = ("a", "b", "c")
+            elif abs(small.cell.gamma - 120) < 1e-5:
+                axes = ("a", "b")
     output = dict(lattice)
     supplied = [float(output[axis]) for axis in axes if output[axis] is not None]
     if supplied and any(not math.isclose(value, supplied[0], rel_tol=1e-8, abs_tol=1e-8) for value in supplied):
@@ -647,11 +657,9 @@ def fetch_prototypes(
 
 
 def _redact_provider_error(message: object, key: str | None, provider: Any) -> str:
-    text = str(message)
-    for secret in (key, getattr(provider, "api_key", "")):
-        if isinstance(secret, str) and secret.strip():
-            text = text.replace(secret.strip(), "[redacted]")
-    return text
+    from .storage.safety import redact_secrets
+
+    return redact_secrets(message, key, getattr(provider, "api_key", ""))
 
 
 def _element_set(elements: Sequence[str]) -> frozenset[str]:
@@ -948,7 +956,7 @@ def _site_groups(block: gemmi.cif.Block) -> list[_SiteGroup]:
         element = _element_from_row(raw)
         fract = {axis: raw.get(f"_atom_site_fract_{axis}", "") for axis in _FRACT_KEYS}
         values = {axis: _parse_float(fract[axis]) for axis in _FRACT_KEYS}
-        key = tuple(round(values[axis], 4) for axis in _FRACT_KEYS)
+        key = tuple(round(values[axis] % 1.0, 4) % 1.0 for axis in _FRACT_KEYS)
         group = grouped.get(key)
         if group is None:
             group = _SiteGroup("metal", [], (), fract, values)
@@ -1398,7 +1406,10 @@ def _parse_float(token: str) -> float:
         raise ValueError(f"CIF number is missing: {token!r}.")
     if re.fullmatch(r"[+-]?\d+(?:\.\d+)?/[+-]?\d+(?:\.\d+)?", text):
         numerator, denominator = text.split("/", 1)
-        value = float(numerator) / float(denominator)
+        denom = float(denominator)
+        if denom == 0.0:
+            raise ValueError(f"CIF fraction has zero denominator: {token!r}.")
+        value = float(numerator) / denom
     else:
         try:
             value = float(text)
@@ -1423,11 +1434,7 @@ def _parse_decimal(token: str) -> Decimal:
 def _quote_cif(value: str) -> str:
     if value and re.fullmatch(r"[A-Za-z0-9_./+\-]+", value):
         return value
-    if "'" not in value:
-        return f"'{value}'"
-    if '"' not in value:
-        return f'"{value}"'
-    raise ValueError("CIF text contains both quote characters.")
+    return gemmi.cif.quote(value)
 
 
 def _erase_pair(block: gemmi.cif.Block, tag: str) -> None:

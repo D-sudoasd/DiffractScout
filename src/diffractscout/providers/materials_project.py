@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from ..elasticity import MP_CONVENTIONAL_CIF_FRAME, MP_IEEE_CONVENTIONAL_FRAME
 from ..models import CandidateRecord, DownloadArtifact
+from ..storage.safety import redact_secrets
 from ..structure_types import infer_structure_type
 from ..utils import slugify, utc_now_iso, write_json
 
@@ -265,7 +266,7 @@ class MaterialsProjectProvider:
         semantic loss.
         """
 
-        search = getattr(endpoint, "search")
+        search = endpoint.search
         attempts = [
             dict(kwargs),
             {key: value for key, value in kwargs.items() if key not in {"chunk_size", "num_chunks"}},
@@ -341,7 +342,7 @@ class MaterialsProjectProvider:
                 except TypeError:
                     docs = search(material_ids=material_ids, fields=fields)
         except Exception as exc:
-            return {}, str(exc)
+            return {}, redact_secrets(exc, getattr(self, "api_key", None))
         return (
             {
                 str(_value(doc, "material_id", "") or "").lower(): doc
@@ -421,7 +422,8 @@ class MaterialsProjectProvider:
                 "nature_of_data": "DFT_calculated" if (raw is not None or ieee is not None) else "none",
                 "numerical_cij": raw is not None or ieee is not None,
                 "query_error": query_error,
-                "usable_for_hkl_modulus": status == "ok" and stiffness is not None,
+                # Downstream transform verification lives elsewhere; emitted MP records stay fail-closed.
+                "usable_for_hkl_modulus": False,
                 "not_experimental": True,
                 "coordinate_frame": coordinate_frame,
             },
@@ -492,14 +494,18 @@ class MaterialsProjectProvider:
                             candidate=candidate,
                             cif_path=None,
                             status="failed",
-                            error=str(exc),
+                            error=redact_secrets(exc, getattr(self, "api_key", None)),
                             provider_metadata={**self.metadata(), "retryable": transient_error(exc)},
                         )
                     )
 
             if include_elasticity:
                 documents, elasticity_query_error = self._elasticity_documents(
-                    mpr, [candidate.material_id for candidate, _path in successful]
+                    mpr,
+                    [
+                        candidate.material_id.strip().lower()
+                        for candidate, _path in successful
+                    ],
                 )
             else:
                 documents, elasticity_query_error = {}, ""
@@ -507,10 +513,11 @@ class MaterialsProjectProvider:
         elasticity_by_id: dict[str, tuple[Path, str, str]] = {}
         if include_elasticity:
             for candidate, path in successful:
-                elasticity_by_id[candidate.material_id] = self._write_elasticity(
+                norm_id = candidate.material_id.strip().lower()
+                elasticity_by_id[norm_id] = self._write_elasticity(
                     candidate,
                     path,
-                    documents.get(candidate.material_id),
+                    documents.get(norm_id),
                     conventional_unit_cell=conventional_unit_cell,
                     query_error=elasticity_query_error,
                     return_status=True,
@@ -519,17 +526,25 @@ class MaterialsProjectProvider:
             DownloadArtifact(
                 candidate=item.candidate,
                 cif_path=item.cif_path,
-                elasticity_path=(elasticity_by_id[item.candidate.material_id][0] if item.candidate.material_id in elasticity_by_id else None),
+                elasticity_path=(
+                    elasticity_by_id[norm_id][0]
+                    if (norm_id := item.candidate.material_id.strip().lower()) in elasticity_by_id
+                    else None
+                ),
                 status=item.status,
                 error=item.error,
                 elasticity_status=(
-                    elasticity_by_id[item.candidate.material_id][1]
-                    if item.candidate.material_id in elasticity_by_id
+                    elasticity_by_id[norm_id][1]
+                    if (norm_id := item.candidate.material_id.strip().lower()) in elasticity_by_id
                     else "not_requested"
                     if not include_elasticity and item.status == "ok"
                     else ""
                 ),
-                elasticity_error=(elasticity_by_id[item.candidate.material_id][2] if item.candidate.material_id in elasticity_by_id else ""),
+                elasticity_error=(
+                    elasticity_by_id[norm_id][2]
+                    if (norm_id := item.candidate.material_id.strip().lower()) in elasticity_by_id
+                    else ""
+                ),
                 provider_metadata=item.provider_metadata,
             )
             for item in results

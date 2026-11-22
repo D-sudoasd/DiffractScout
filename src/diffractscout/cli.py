@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
-from .console import configure_cli_output
 from .benchmark import run_reference_benchmarks, verify_benchmark_bundle
 from .cli_presets import (
     add_analysis_options,
@@ -17,9 +16,16 @@ from .cli_presets import (
     save_cli_preset,
     show_cli_preset,
 )
+from .console import (
+    _diagnostic_lines,  # noqa: F401
+    _pipeline_exit_code,
+    _print_result,
+    _result_artifact_paths,  # noqa: F401
+    configure_cli_output,
+)
 from .demo import write_demo_inputs
 from .inspection import format_inspection, inspect_bundle
-from .models import AnalysisSettings, DiscoverySettings, PipelineResult
+from .models import AnalysisSettings, DiscoverySettings
 from .pipeline import analyze_cifs, export_discovery, run_pipeline
 from .providers.materials_project import MaterialsProjectProvider
 from .utils import to_jsonable
@@ -49,83 +55,6 @@ def _api_key(args: argparse.Namespace) -> str:
     return value
 
 
-def _diagnostic_lines(result: PipelineResult) -> list[tuple[str, str]]:
-    """Render diagnostics with their recorded severity, retaining legacy warnings."""
-
-    lines: list[tuple[str, str]] = []
-    represented_messages: set[str] = set()
-    seen: set[tuple[str, str, str]] = set()
-    for item in result.diagnostics:
-        level = item.level.lower()
-        if level not in {"warning", "error"}:
-            continue
-        name = item.item or ""
-        message = item.message
-        key = (level, name, message)
-        if key not in seen:
-            seen.add(key)
-            lines.append((level.upper(), f"{name}: {message}" if name else message))
-        represented_messages.add(f"{name}: {message}" if name else message)
-
-    for warning in result.warnings:
-        message = str(warning)
-        if message not in represented_messages:
-            key = ("warning", "", message)
-            if key not in seen:
-                seen.add(key)
-                lines.append(("WARNING", message))
-            represented_messages.add(message)
-    return lines
-
-
-def _result_artifact_paths(
-    result: PipelineResult, *, excel_path: str | Path | None = None
-) -> dict[str, str]:
-    output_dir = result.output_dir
-    artifacts: dict[str, str] = {}
-    artifacts["manifest"] = str(result.manifest_path)
-    diagnostics_path = output_dir / "diagnostics.csv"
-    if diagnostics_path.is_file():
-        artifacts["diagnostics"] = str(diagnostics_path)
-    workbook = Path(excel_path).expanduser() if excel_path is not None else output_dir / "results.xlsx"
-    if workbook.is_file():
-        artifacts["excel"] = str(workbook.resolve())
-    return artifacts
-
-
-def _print_result(
-    result: PipelineResult,
-    *,
-    as_json: bool = False,
-    excel_path: str | Path | None = None,
-) -> None:
-    if as_json:
-        print(json.dumps(to_jsonable(result), indent=2, ensure_ascii=False))
-        return
-    artifact_paths = _result_artifact_paths(result, excel_path=excel_path)
-    diagnostic_lines = _diagnostic_lines(result)
-    warning_count = sum(1 for level, _ in diagnostic_lines if level == "WARNING")
-    error_count = sum(1 for level, _ in diagnostic_lines if level == "ERROR")
-    reflection_count = sum(len(item.reflections) for item in result.analyses)
-    print(f"Output: {result.output_dir}")
-    print(f"Manifest: {result.manifest_path}")
-    if "excel" in artifact_paths:
-        print(f"Excel: {artifact_paths['excel']}")
-    if "diagnostics" in artifact_paths:
-        print(f"Diagnostics: {artifact_paths['diagnostics']}")
-    print(f"Analyzed phases: {len(result.analyses)}")
-    print(f"Reflections: {reflection_count}")
-    print(f"Warnings: {warning_count}")
-    print(f"Errors: {error_count}")
-    if result.discovery is not None:
-        print(f"Discovered candidates: {len(result.discovery.candidates)}")
-    if result.downloads:
-        successful = sum(1 for item in result.downloads if item.status == "ok")
-        print(f"Downloads: {successful}/{len(result.downloads)} successful")
-    for level, message in diagnostic_lines:
-        print(f"{level}: {message}", file=sys.stderr)
-
-
 def _print_fetch(result: Any) -> None:
     print(f"Output: {result.output_dir}")
     print(f"Index: {result.index_path}")
@@ -146,21 +75,6 @@ def _print_adapt(result: Any) -> None:
     print("Occupancies: " + " ".join(f"{element}={value}" for element, value in result.occupancies.items()))
     for warning in result.warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
-
-
-def _pipeline_exit_code(result: object) -> int:
-    """Return a machine-actionable status for batch workflows.
-
-    0 means at least one phase succeeded and no error diagnostics were emitted;
-    3 means a usable partial bundle was produced with one or more failed items;
-    2 means no phase analysis succeeded.
-    """
-
-    analyses = list(getattr(result, "analyses", []) or [])
-    if not analyses:
-        return 2
-    diagnostics = list(getattr(result, "diagnostics", []) or [])
-    return 3 if any(item.level == "error" for item in diagnostics) else 0
 
 
 def _add_analysis_options(
@@ -545,7 +459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 weight_percent=args.wt, atomic_percent=args.at, host=args.host,
                 phases=args.phases, template_args=args.templates,
                 parameter_file=args.parameters, offline=args.offline,
-                api_key=str(args.api_key or os.environ.get("MP_API_KEY", "")).strip() or None,
+                api_key=None if args.offline else (str(args.api_key or os.environ.get("MP_API_KEY", "")).strip() or None),
                 max_subsystems=args.max_subsystems, max_prototype_attempts=args.max_prototype_attempts,
                 preview_wavelength_A=args.preview_wavelength,
             )
@@ -595,7 +509,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         RuntimeError,
         OSError,
     ) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        from .storage.safety import redact_secrets
+
+        message = redact_secrets(
+            exc,
+            getattr(args, "api_key", None),
+            os.environ.get("MP_API_KEY"),
+            os.environ.get("MATERIALS_PROJECT_API_KEY"),
+        )
+        print(f"ERROR: {message}", file=sys.stderr)
         return 2
     parser.error(f"Unknown command: {args.command}")
     return 2

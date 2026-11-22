@@ -12,6 +12,8 @@ from openpyxl.utils.cell import quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.worksheet import Worksheet
 
+from .storage.safety import safe_spreadsheet_text
+
 
 _NAVY = "16324F"
 _TEAL = "167D8D"
@@ -40,10 +42,7 @@ _BOTTOM_BORDER = Border(bottom=Side(style="hair", color="D5DEE7"))
 def _safe_text(value: Any) -> str:
     """Keep untrusted workbook text literal instead of letting Excel parse formulas."""
 
-    text = str(value)
-    if text and text[0] in {"=", "+", "-", "@", "\t", "\r", "\n"}:
-        return "'" + text
-    return text
+    return safe_spreadsheet_text(value)
 
 
 def _summary_values(summary: list[dict[str, Any]]) -> dict[str, Any]:
@@ -73,7 +72,7 @@ def _summary_scalar(value: Any) -> str:
         return "是" if value else "否"
     if isinstance(value, float) and math.isfinite(value):
         return format(value, ".5g")
-    return _safe_text(value)
+    return str(value)
 
 
 def _significant_number_format(value: int | float, digits: int = 5) -> str:
@@ -125,7 +124,7 @@ def _write_numeric_or_text(cell: Any, value: Any, *, missing: str) -> None:
             cell.number_format = _significant_number_format(numeric)
             cell.alignment = _TITLE_ALIGNMENT
             return
-    cell.value = _summary_scalar(value) if value is not None else missing
+    cell.value = _safe_text(_summary_scalar(value)) if value is not None else missing
 
 
 def _display_radiation_source(value: Any, *, lab_views: bool) -> str:
@@ -149,7 +148,7 @@ def _display_radiation_source(value: Any, *, lab_views: bool) -> str:
         return "能量输入" if lab_views else "Energy input"
     if source == "custom_source_wavelength":
         return "自定义波长" if lab_views else "Custom wavelength"
-    return _safe_text(source)
+    return source
 
 
 def _display_profile_model(value: Any, *, lab_views: bool, missing: str) -> str:
@@ -163,7 +162,7 @@ def _display_profile_model(value: Any, *, lab_views: bool, missing: str) -> str:
     }
     if model in names:
         return names[model][0 if lab_views else 1]
-    return _safe_text(value)
+    return str(value)
 
 
 def _display_input_mode(value: Any, *, lab_views: bool, missing: str) -> str:
@@ -177,7 +176,7 @@ def _display_input_mode(value: Any, *, lab_views: bool, missing: str) -> str:
     mode = str(value).casefold()
     if mode in modes:
         return modes[mode][0 if lab_views else 1]
-    return _safe_text(value)
+    return str(value)
 
 
 def add_overview_sheet(
@@ -262,8 +261,9 @@ def add_overview_sheet(
     heading = worksheet["A1"]
     heading.value = _safe_text(labels["title"])
     heading.font = _TITLE_FONT
-    heading.fill = _NAVY_FILL
     heading.alignment = _TITLE_ALIGNMENT
+    for col in range(1, 6):
+        worksheet.cell(row=1, column=col).fill = _NAVY_FILL
     worksheet.row_dimensions[1].height = 36
 
     row = 3
@@ -274,8 +274,9 @@ def add_overview_sheet(
         worksheet.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
         cell = worksheet.cell(row=row, column=1, value=_safe_text(label))
         cell.font = _SECTION_FONT
-        cell.fill = _TEAL_FILL
         cell.alignment = _TITLE_ALIGNMENT
+        for col in range(1, 6):
+            worksheet.cell(row=row, column=col).fill = _TEAL_FILL
         worksheet.row_dimensions[row].height = 23
         row += 1
         return section_row
@@ -318,8 +319,9 @@ def add_overview_sheet(
     for column, value in ((1, labels["parameter"]), (2, labels["value"])):
         cell = worksheet.cell(row=row, column=column, value=_safe_text(value))
         cell.font = _HEADER_FONT
-        cell.fill = _NAVY_FILL
         cell.alignment = _CENTER_ALIGNMENT
+    for col in range(1, 6):
+        worksheet.cell(row=row, column=col).fill = _NAVY_FILL
     row += 1
     missing = labels["no_data"]
     wavelength = values.get("effective_wavelength_A")
@@ -354,8 +356,8 @@ def add_overview_sheet(
         label_cell.alignment = _TOP_WRAP_ALIGNMENT
         value_cell.alignment = _TOP_WRAP_ALIGNMENT
         fill = _PALE_BLUE_FILL if index % 2 == 0 else _WHITE_FILL
-        label_cell.fill = fill
-        value_cell.fill = fill
+        for col in range(1, 6):
+            worksheet.cell(row=row, column=col).fill = fill
         worksheet.row_dimensions[row].height = _estimated_row_height(
             ((label_cell.value, 25), (value_cell.value, run_value_width))
         )
@@ -382,11 +384,11 @@ def add_overview_sheet(
             symbol = phase.get("space_group_symbol")
             number = phase.get("space_group_number")
             if symbol not in (None, "") and number not in (None, ""):
-                space_group = f"{_safe_text(symbol)} ({_safe_text(number)})"
+                space_group = f"{symbol} ({number})"
             elif symbol not in (None, ""):
-                space_group = _safe_text(symbol)
+                space_group = str(symbol)
             elif number not in (None, ""):
-                space_group = _safe_text(number)
+                space_group = str(number)
             else:
                 space_group = missing
             phase_values = (
@@ -426,8 +428,9 @@ def add_overview_sheet(
     for column, value in ((1, labels["sheet"]), (2, labels["contents"])):
         cell = worksheet.cell(row=row, column=column, value=_safe_text(value))
         cell.font = _HEADER_FONT
-        cell.fill = _NAVY_FILL
         cell.alignment = _CENTER_ALIGNMENT
+    for col in range(1, 6):
+        worksheet.cell(row=row, column=col).fill = _NAVY_FILL
     row += 1
     descriptions = {
         "Summary": "导出设置与来源摘要" if lab_views else "Export settings and provenance summary",
@@ -462,7 +465,7 @@ def add_overview_sheet(
             ((name_cell.value, 25), (content_cell.value, sum((24, 23, 16, 25))))
         )
         if index % 2 == 1:
-            for cell in worksheet[row][:2]:
+            for cell in worksheet[row][:5]:
                 cell.fill = _PALE_BLUE_FILL
         row += 1
 

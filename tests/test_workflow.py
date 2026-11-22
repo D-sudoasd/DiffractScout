@@ -391,3 +391,39 @@ def test_offline_preparation_and_analysis_produce_verified_models(workspace):
     result = load_result_object(status["run_id"], workspace=workspace)
     assert len(result.analyses) == 1
     assert result.analyses[0].structure.space_group_number == 229
+
+
+def test_snapshot_request_does_not_turn_discovered_sidecar_into_override(
+    tmp_path: Path, demo_inputs: Path
+) -> None:
+    import json
+    from diffractscout.workflow.contracts import WorkflowRequest
+    from diffractscout.workflow.snapshots import snapshot_request
+
+    cif = next(demo_inputs.glob("*.cif"))
+    copied_cif = tmp_path / cif.name
+    copied_cif.write_bytes(cif.read_bytes())
+    sidecar = tmp_path / f"{cif.stem}_elasticity.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "material_id": "mp-149",
+                "elastic_tensor": [
+                    [165.0, 64.0, 64.0, 0.0, 0.0, 0.0],
+                    [64.0, 165.0, 64.0, 0.0, 0.0, 0.0],
+                    [64.0, 64.0, 165.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 79.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 79.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 79.0],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    root = tmp_path / "run_snapshot"
+    root.mkdir()
+    req = WorkflowRequest.from_dict({"workflow": "analyze", "inputs": [str(copied_cif)]})
+    snap = snapshot_request(root, req)
+    assert snap.elastic_overrides == {}
+    source_map = json.loads((root / "sources" / "source-map.json").read_text(encoding="utf-8"))
+    assert source_map["elastic_overrides"] == {}

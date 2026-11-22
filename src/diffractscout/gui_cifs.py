@@ -7,7 +7,6 @@ import queue
 import re
 import threading
 import time
-import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -153,12 +152,9 @@ def _worker_run(
 def _open_path(path: Path) -> None:
     """Open a report or output directory using the platform's registered app."""
 
-    if os.name == "nt":  # pragma: no cover - Windows integration
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    elif path.is_dir():
-        webbrowser.open(path.as_uri())
-    else:
-        webbrowser.open(path.as_uri())
+    from .desktop.platform import open_path
+
+    open_path(path)
 
 
 if tk is not None:
@@ -851,8 +847,14 @@ if tk is not None:
             # It may finish writing output after this window is closed, without
             # calling after(), configure(), or any other Tk method.
             if self._on_close is not None:
-                self._on_close()
-            self.destroy()
+                try:
+                    self._on_close()
+                except tk.TclError:
+                    pass
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
 
 else:
 

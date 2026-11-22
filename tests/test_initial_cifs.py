@@ -336,10 +336,10 @@ def test_candidate_failure_credentials_are_redacted_after_fallback(tmp_path, pas
 
 
 def test_publication_race_preserves_external_target(tmp_path, monkeypatch):
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     output = tmp_path / "race"
-    original = pipeline._rename_directory_noreplace
+    original = transactions._rename_directory_noreplace
 
     def raced(source, target):
         if target == output:
@@ -347,7 +347,7 @@ def test_publication_race_preserves_external_target(tmp_path, monkeypatch):
             (target / "external.txt").write_text("keep external data")
         original(source, target)
 
-    monkeypatch.setattr(pipeline, "_rename_directory_noreplace", raced)
+    monkeypatch.setattr(transactions, "_rename_directory_noreplace", raced)
     with pytest.raises(FileExistsError):
         prepare_cifs("TC4", output, offline=True)
     assert (output / "external.txt").read_text() == "keep external data"

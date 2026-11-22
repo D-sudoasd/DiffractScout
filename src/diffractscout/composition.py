@@ -217,8 +217,29 @@ def _reject_embedded_alias_tokens(text: str) -> None:
 
     for token in re.findall(r"[A-Za-z0-9]+", text):
         lowered = token.lower()
+        is_multi_element_formula = bool(
+            re.fullmatch(r"(?:[A-Z][a-z]?(?:\d+(?:\.\d+)?)?){2,}", token)
+        )
         for alias in ALLOY_ALIASES:
             if lowered != alias and alias in lowered:
+                # Allow strict multi-element chemical formulas such as "Tc4O7"
+                # when the embedded substring is the Tc4 element+count segment
+                # and every element symbol in the formula is valid.
+                if alias == "tc4" and is_multi_element_formula:
+                    idx = lowered.find(alias)
+                    after = token[idx + len(alias) :]
+                    before_ok = idx == 0 or token[idx - 1].isdigit() or token[idx - 1].islower()
+                    token_segment = token[idx : idx + len(alias)]
+                    starts_upper_element = bool(
+                        re.match(r"^[A-Z][a-z]?\d+$", token_segment)
+                    )
+                    after_ok = not after or after[0].isupper()
+                    elements = ELEMENT_RE.findall(token)
+                    valid_elements = len(elements) >= 2 and all(
+                        normalize_element(sym) is not None for sym in elements
+                    )
+                    if before_ok and starts_upper_element and after_ok and valid_elements:
+                        continue
                 raise ValueError(
                     f"Composition token {token!r} contains non-standalone alias "
                     f"{alias!r}; refusing ambiguous composition input."
@@ -311,10 +332,20 @@ def parse_composition_text(text: str) -> ParsedComposition:
     # a single-element token must include an explicit stoichiometric number
     # (for example C60 or O2). Alias candidates are skipped so all-uppercase
     # aliases such as IN718 cannot be reinterpreted as unrelated elements.
-    for match in FORMULA_CANDIDATE_RE.finditer(normalized_raw.replace("-", "")):
+    compact_chars: list[str] = []
+    compact_to_orig: list[int] = []
+    for orig_idx, ch in enumerate(normalized_raw):
+        if ch != "-":
+            compact_chars.append(ch)
+            compact_to_orig.append(orig_idx)
+    compact_raw = "".join(compact_chars)
+
+    for match in FORMULA_CANDIDATE_RE.finditer(compact_raw):
         token = match.group(0)
+        orig_start = compact_to_orig[match.start()]
+        orig_end = compact_to_orig[match.end() - 1] + 1
         if any(
-            match.start() < end and match.end() > start
+            orig_start < end and orig_end > start
             for start, end in explicit_percent_spans
         ):
             continue

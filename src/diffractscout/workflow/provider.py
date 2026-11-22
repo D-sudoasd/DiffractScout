@@ -9,7 +9,7 @@ from typing import Any
 
 from ..models import CandidateRecord, DownloadArtifact
 from ..network import transient_error
-from ..pipeline import _normalize_download_artifacts, _reconcile_download_coverage
+from ..storage.staging import _normalize_download_artifacts, _reconcile_download_coverage
 from ..utils import to_jsonable, write_json
 from .checkpoints import fingerprint, publish_checkpoint, verify_checkpoint
 from .store import read_json

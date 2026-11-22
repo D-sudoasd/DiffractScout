@@ -478,14 +478,36 @@ def _spglib_crosscheck(
 
     try:
         sites = list(small.get_all_unit_cell_sites())
+        if not sites:
+            return None, None, "failed"
         lattice = np.asarray(small.cell.orth.mat, dtype=float).T
-        positions = np.asarray(
-            [[site.fract.x, site.fract.y, site.fract.z] for site in sites],
-            dtype=float,
-        )
-        atomic_numbers = np.asarray(
-            [site.element.atomic_number for site in sites], dtype=int
-        )
+        grouped_positions: list[list[float]] = []
+        site_compositions: list[list[tuple[int, float]]] = []
+        for site in sites:
+            coords = (site.fract.x % 1.0, site.fract.y % 1.0, site.fract.z % 1.0)
+            entry = (int(site.element.atomic_number), round(float(site.occ), 5))
+            group_idx: int | None = None
+            for idx, existing in enumerate(grouped_positions):
+                if all(
+                    min(abs(c - e), 1.0 - abs(c - e)) < 1e-4
+                    for c, e in zip(coords, existing, strict=True)
+                ):
+                    group_idx = idx
+                    break
+            if group_idx is None:
+                grouped_positions.append([coords[0], coords[1], coords[2]])
+                site_compositions.append([entry])
+            else:
+                site_compositions[group_idx].append(entry)
+        positions = np.asarray(grouped_positions, dtype=float)
+        species_ids: dict[tuple[tuple[int, float], ...], int] = {}
+        atomic_number_list: list[int] = []
+        for composition in site_compositions:
+            signature = tuple(sorted(composition))
+            if signature not in species_ids:
+                species_ids[signature] = len(species_ids) + 1
+            atomic_number_list.append(species_ids[signature])
+        atomic_numbers = np.asarray(atomic_number_list, dtype=int)
         with warning_control.catch_warnings():
             # spglib 2.7 warns before its 2.8 exception-mode transition. The
             # cross-check already handles failure explicitly, so suppress only

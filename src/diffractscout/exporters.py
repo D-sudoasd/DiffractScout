@@ -32,6 +32,7 @@ from .models import (
     DownloadArtifact,
     PhaseAnalysis,
 )
+from .storage.safety import safe_spreadsheet_text as _safe_spreadsheet_text
 from .utils import package_versions, runtime_environment, sha256_file, to_jsonable, utc_now_iso, write_json
 
 CANDIDATE_HEADERS = [item.name for item in fields(CandidateRecord)]
@@ -192,14 +193,6 @@ def _portable_path(value: Path, bundle_root: Path | None = None) -> str:
     return value.name
 
 
-def _safe_spreadsheet_text(value: str) -> str:
-    """Prevent externally sourced text from being interpreted as a spreadsheet formula."""
-
-    if value and value[0] in {"=", "+", "-", "@", "\t", "\r", "\n"}:
-        return "'" + value
-    return value
-
-
 def _cell_value(value: Any, bundle_root: Path | None = None) -> Any:
     if value is None:
         return ""
@@ -251,7 +244,7 @@ def _portable_json_value(value: Any, bundle_root: Path | None = None) -> Any:
             normalized.append(
                 (portable_key, _portable_json_value(item, bundle_root))
             )
-        return {key: item for key, item in sorted(normalized, key=lambda pair: pair[0])}
+        return dict(sorted(normalized, key=lambda pair: pair[0]))
     if isinstance(value, (list, tuple)):
         return [_portable_json_value(item, bundle_root) for item in value]
     if isinstance(value, (set, frozenset)):
@@ -668,7 +661,13 @@ def write_excel_workbook(
     if export_lab_views:
         _add_guide_sheet(workbook, "使用说明", user_guide_rows())
         zh_headers = list(BEGINNER_PEAK_HEADERS_ZH.keys())
-        _add_sheet(workbook, "推荐峰表", beginner_peak_rows_zh(peaks), zh_headers)
+        _add_sheet(
+            workbook,
+            "推荐峰表",
+            beginner_peak_rows_zh(peaks),
+            zh_headers,
+            bundle_root=bundle_root,
+        )
     _add_sheet(workbook, "Summary", summary, SUMMARY_HEADERS, bundle_root=bundle_root)
     _add_sheet(workbook, "Peaks", peaks, PEAK_HEADERS, bundle_root=bundle_root)
     _add_sheet(workbook, "Phases", phases, PHASE_HEADERS, bundle_root=bundle_root)
@@ -897,12 +896,11 @@ def _bundle_readme(
             f"Diagnostics: {len(diagnostics)} ({sum(item.level == 'error' for item in diagnostics)} errors).",
         ]
     )
-    if include_excel:
-        if effective_export_lab_views:
-            contents.append(
-                "Excel lab views are enabled: `results.xlsx` includes `使用说明`, `推荐峰表`, "
-                "and eligible per-phase convenience sheets."
-            )
+    if include_excel and effective_export_lab_views:
+        contents.append(
+            "Excel lab views are enabled: `results.xlsx` includes `使用说明`, `推荐峰表`, "
+            "and eligible per-phase convenience sheets."
+        )
     if effective_include_figures:
         contents.append("2theta figure files are emitted under `figures/`.")
     if discovery is not None:

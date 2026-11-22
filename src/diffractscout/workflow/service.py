@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from ..pipeline import _validate_input_output_separation
+from ..storage.safety import validate_input_output_separation as _validate_input_output_separation
 from ..utils import utc_now_iso, write_json
 from .checkpoints import environment, fingerprint
 from .contracts import WorkflowRequest, plan_workflow
@@ -140,6 +140,7 @@ def cancel_job(run_id: str, *, workspace=None) -> dict:
 
 def resume_job(run_id: str, *, workspace=None, background=True, provider=None, api_key=None) -> dict:
     root = job_path(workspace, run_id)
+    expected_attempt: int | None = None
     with file_lock(root / "control.lock", blocking=True):
         state = status_job(run_id, workspace=workspace)
         if state["active"]:
@@ -156,8 +157,11 @@ def resume_job(run_id: str, *, workspace=None, background=True, provider=None, a
         if background:
             _launch(root, api_key=api_key)
         else:
-            from .runner import execute
-            return execute(root, provider=provider, api_key=api_key, expected_attempt=state["attempt"])
+            expected_attempt = state["attempt"]
+    if expected_attempt is not None:
+        from .runner import execute
+
+        return execute(root, provider=provider, api_key=api_key, expected_attempt=expected_attempt)
     return status_job(run_id, workspace=workspace)
 
 
@@ -172,13 +176,17 @@ def run_batch(requests, *, workspace=None, max_workers=1, background=False) -> d
         roots, entries = [], []
         for request in requests:
             try:
-                root = _create(request, workspace=base)[0]
-                roots.append(root)
+                root, created = _create(request, workspace=base)
                 entries.append(root)
+                if created and read_json(root / "state.json")["state"] == "pending":
+                    roots.append(root)
             except (ValueError, OSError, RuntimeError) as exc:
                 entries.append({"state": "failed", "diagnostics": [{"code": "INVALID_REQUEST", "message": str(exc)}]})
         if not roots:
-            return {"state": "failed", "jobs": entries}
+            jobs = [status_job(entry.name, workspace=base) if isinstance(entry, Path) else entry for entry in entries]
+            successes = sum(row["state"] == "completed" for row in jobs)
+            state = "completed" if successes == len(jobs) else "partial" if any(row["state"] in {"completed", "partial"} for row in jobs) else "failed"
+            return {"batch_id": None, "state": state, "jobs": jobs}
         # Repeated submission IDs are references to one task, not invitations
         # for the batch scheduler to execute the same task a second time.
         roots = list(dict.fromkeys(roots))

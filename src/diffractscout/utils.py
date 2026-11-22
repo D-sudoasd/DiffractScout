@@ -8,6 +8,7 @@ import platform
 import re
 import sys
 import tempfile
+import time
 import warnings
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
@@ -58,17 +59,27 @@ def to_jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        if value.ndim == 0:
+            return to_jsonable(value.item())
+        return [to_jsonable(item) for item in value.tolist()]
     if isinstance(value, np.generic):
-        return value.item()
+        return to_jsonable(value.item())
     if isinstance(value, float):
         return value if np.isfinite(value) else None
     if isinstance(value, complex):
-        return {"real": value.real, "imag": value.imag}
+        return {
+            "real": to_jsonable(float(value.real)),
+            "imag": to_jsonable(float(value.imag)),
+        }
     if isinstance(value, dict):
         return {str(key): to_jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set)):
+    if isinstance(value, (list, tuple)):
         return [to_jsonable(item) for item in value]
+    if isinstance(value, set):
+        return [
+            to_jsonable(item)
+            for item in sorted(value, key=lambda item: (type(item).__qualname__, repr(item)))
+        ]
     return value
 
 
@@ -90,10 +101,24 @@ def write_json(path: str | Path, payload: Any) -> Path:
                     indent=2,
                     ensure_ascii=False,
                     sort_keys=True,
+                    allow_nan=False,
                 )
                 + "\n"
             )
-        temporary.replace(output)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "nt":
+            # Concurrent Windows readers can briefly hold state/summary files open.
+            for attempt in range(20):
+                try:
+                    temporary.replace(output)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(min(0.025, 0.005 * (attempt + 1)))
+        else:
+            temporary.replace(output)
     finally:
         if descriptor != -1:
             try:

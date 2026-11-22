@@ -350,3 +350,23 @@ def test_real_local_job_survives_close_and_reopens_verified_result(tmp_path):
     finally:
         if not closed:
             app.destroy()
+
+
+def test_task_view_clears_inflight_flags_on_error_and_renders_unknown_state(task_window):
+    root, view, api, lang, delivered = task_window
+
+    view._refreshing = True
+    view._messages.put((view._generation, "error", ("jobs", None, "list failed")))
+    pump(root, lambda: not view._refreshing)
+    assert not view._refreshing
+    assert "list failed" in view.message.get()
+
+    view._opening.add("old-run")
+    view._messages.put((view._generation, "error", ("result", "old-run", "open failed")))
+    pump(root, lambda: "old-run" not in view._opening)
+    assert "open failed" in view.message.get()
+
+    api.jobs["old-run"]["state"] = "custom_unknown_state"
+    view.refresh()
+    pump(root, lambda: view.tree.set("old-run", "state") == "custom_unknown_state")
+    assert view.tree.set("old-run", "state") == "custom_unknown_state"

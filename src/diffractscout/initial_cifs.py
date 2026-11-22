@@ -339,21 +339,25 @@ def _acquire_prototype(
             )
             raw_path.unlink(missing_ok=True)
             model_path.unlink(missing_ok=True)
+        except BaseException:
+            raw_path.unlink(missing_ok=True)
+            model_path.unlink(missing_ok=True)
+            raise
     raise ValueError(
         f"No validated {phase} prototype for host {host}. Untried database candidates: {max(0, len(shortlist) - max_prototype_attempts)}. Attempts: {attempts or 'no eligible candidate or local template'}"
     )
 
 
 def _redact_text(value: Any, key: str | Sequence[str]) -> Any:
+    secrets = (key,) if isinstance(key, str) else tuple(key)
     if isinstance(value, str):
-        for secret in [key] if isinstance(key, str) else key:
-            if secret:
-                value = value.replace(secret, "[redacted]")
-        return value
+        from .storage.safety import redact_secrets
+
+        return redact_secrets(value, *secrets)
     if isinstance(value, dict):
-        return {name: _redact_text(item, key) for name, item in value.items()}
+        return {name: _redact_text(item, secrets) for name, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact_text(item, key) for item in value]
+        return [_redact_text(item, secrets) for item in value]
     return value
 
 
@@ -507,10 +511,11 @@ def prepare_cifs(
         include_patterns=False,
     )
     validate_analysis_settings(preview_settings)
-    from .pipeline import _reject_reparse_components, _rename_directory_noreplace
+    from .storage import safety as _safety
+    from .storage import transactions as _transactions
 
     target = Path(os.path.abspath(os.fspath(Path(output_dir).expanduser())))
-    _reject_reparse_components(target, label="initial CIF output")
+    _safety.reject_reparse_components(target, label="initial CIF output")
     if target.exists():
         raise FileExistsError(f"Refusing to overwrite {target}; choose a new output directory.")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -544,7 +549,7 @@ def prepare_cifs(
             query_status = "queried"
         except Exception as exc:
             query_status = "failed"
-            query_warnings.append(str(exc).replace(key, "[redacted]") if key else str(exc))
+            query_warnings.append(_redact_text(str(exc), redaction_keys))
     elif missing and not offline:
         query_status = "no_api_key"
     provider_metadata = {}
@@ -697,7 +702,7 @@ def prepare_cifs(
                     {
                         "phase": phase,
                         "status": "failed",
-                        "note": str(exc).replace(key, "[redacted]") if key else str(exc),
+                        "note": _redact_text(str(exc), redaction_keys),
                     }
                 )
         records = _redact_text(records, redaction_keys)
@@ -758,8 +763,8 @@ def prepare_cifs(
             raise RuntimeError(
                 "Initial CIF bundle integrity check failed: " + "; ".join(verification["errors"])
             )
-        _reject_reparse_components(target, label="initial CIF output")
-        _rename_directory_noreplace(staging, target)
+        _safety.reject_reparse_components(target, label="initial CIF output")
+        _transactions._rename_directory_noreplace(staging, target)
     return PrepareCifsResult(
         target,
         target / "report.md",

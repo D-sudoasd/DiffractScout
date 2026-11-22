@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .gui_settings import load_analysis_preset, save_analysis_preset
+from .presets import load_analysis_preset, save_analysis_preset
 from .models import AnalysisSettings
 
 _EXPLICIT_ATTR = "_diffractscout_explicit"
@@ -342,20 +342,26 @@ def resolve_cli_analysis(args: argparse.Namespace) -> ResolvedCliAnalysis:
         if "source" in explicit:
             values["source_preset"] = args.source
     elif "source" in explicit:
+        previous_source_preset = values["source_preset"]
         values["source_preset"] = args.source
         if args.source == "Custom":
             if values["input_mode"] == "wavelength" or (
-                values["input_mode"] == "source" and values["source_preset"] == "Custom"
+                values["input_mode"] == "source" and previous_source_preset == "Custom"
             ):
                 if values["radiation_value"] is None:
                     raise ValueError(
                         "Custom source requires --wavelength-A or --energy-keV. "
                         "For a saved energy-mode preset, pass --wavelength-A to switch units."
                     )
-            else:
+            elif values["input_mode"] == "energy":
                 raise ValueError(
                     "Custom source requires a wavelength; pass --wavelength-A. "
                     "An energy-mode preset cannot be reinterpreted as Angstrom."
+                )
+            else:
+                raise ValueError(
+                    "Custom source requires --wavelength-A or --energy-keV. "
+                    "For a saved energy-mode preset, pass --wavelength-A to switch units."
                 )
             values["input_mode"] = "source"
         else:

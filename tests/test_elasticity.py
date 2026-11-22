@@ -530,3 +530,29 @@ def test_unknown_generic_tensor_unit_is_invalid() -> None:
     assert tensor is not None
     assert tensor.status == "invalid"
     assert any("Unsupported elastic stiffness unit" in warning for warning in tensor.warnings)
+
+
+def test_json_sidecar_explicit_query_failure_returns_invalid_tensor(
+    demo_inputs: Path, tmp_path: Path
+) -> None:
+    import json
+
+    cif = tmp_path / "query-failed.cif"
+    shutil.copy2(demo_inputs / "synthetic_fcc_al.cif", cif)
+    sidecar = tmp_path / "query-failed_elasticity.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "status": "elasticity_query_failed",
+                "error": "MP elasticity request timed out",
+                "provenance": {"paired_cif": cif.name, "numerical_cij": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tensor = discover_elastic_tensor(cif)
+    assert tensor is not None
+    assert tensor.status == "invalid"
+    assert tensor.raw_payload_path == sidecar
+    assert any("timed out" in warning for warning in tensor.warnings)

@@ -417,7 +417,10 @@ def plan_workflow(request: WorkflowRequest | Mapping[str, Any], *, provider: Any
     if options["parameter_file"]:
         sources.append(options["parameter_file"])
     if request.output_dir:
-        from ..pipeline import _reject_reparse_components, _validate_input_output_separation
+        from ..storage.safety import (
+            reject_reparse_components as _reject_reparse_components,
+            validate_input_output_separation as _validate_input_output_separation,
+        )
         try:
             _reject_reparse_components(Path(request.output_dir), label="workflow output")
             _validate_input_output_separation(sources, request.output_dir)
@@ -538,8 +541,6 @@ def plan_workflow(request: WorkflowRequest | Mapping[str, Any], *, provider: Any
         required.append("pandas")
         if request.exports["include_excel"]:
             required.append("openpyxl")
-        if needs_analysis and request.analysis["include_figures"]:
-            required.append("matplotlib")
     # Optional provider dependencies are required only for live database work.
     if requires_provider and provider is None:
         required.extend(("mp-api", "pymatgen"))

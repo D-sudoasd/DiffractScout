@@ -24,7 +24,21 @@ _WORKFLOW_EXPORTS = {
     "resume_job", "cancel_job", "status_job", "list_jobs", "read_events", "get_result",
     "run_batch",
 }
-__all__ += sorted(_WORKFLOW_EXPORTS)
+__all__ += [
+    "WorkflowRequest",
+    "cancel_job",
+    "context",
+    "get_result",
+    "list_jobs",
+    "plan_workflow",
+    "read_events",
+    "resume_job",
+    "run_batch",
+    "run_job",
+    "schema",
+    "status_job",
+    "submit_job",
+]
 
 
 def __getattr__(name: str):

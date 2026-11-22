@@ -91,11 +91,11 @@ def test_benchmark_commit_preserves_external_target_and_backup_on_publication_ra
     tmp_path: Path, monkeypatch
 ) -> None:
     import diffractscout.benchmark as benchmark
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "benchmark-race"
     run_reference_benchmarks(target)
-    expected_state = pipeline._capture_target_state(
+    expected_state = transactions._capture_target_state(
         target,
         manifest_name="benchmark_manifest.json",
     )
@@ -110,7 +110,7 @@ def test_benchmark_commit_preserves_external_target_and_backup_on_publication_ra
         (destination / "external.txt").write_text("keep", encoding="utf-8")
         raise FileExistsError("target appeared at benchmark publication")
 
-    monkeypatch.setattr(pipeline, "_rename_directory_noreplace", publish_then_occupy)
+    monkeypatch.setattr(transactions, "_rename_directory_noreplace", publish_then_occupy)
     with pytest.raises(FileExistsError, match="target appeared at benchmark publication"):
         benchmark._commit_directory(
             target,
@@ -128,11 +128,11 @@ def test_benchmark_commit_rejects_unlisted_external_file_before_isolation(
     tmp_path: Path,
 ) -> None:
     import diffractscout.benchmark as benchmark
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "benchmark-external"
     run_reference_benchmarks(target)
-    expected_state = pipeline._capture_target_state(
+    expected_state = transactions._capture_target_state(
         target,
         manifest_name="benchmark_manifest.json",
     )
@@ -178,7 +178,7 @@ def test_benchmark_commit_rejects_external_file_added_to_empty_target(
 def test_benchmark_duplicate_manifest_path_rejects_verifier_and_state_snapshot(
     tmp_path: Path,
 ) -> None:
-    import diffractscout.pipeline as pipeline
+    import diffractscout.storage.transactions as transactions
 
     target = tmp_path / "duplicate-benchmark"
     run_reference_benchmarks(target)
@@ -191,7 +191,7 @@ def test_benchmark_duplicate_manifest_path_rejects_verifier_and_state_snapshot(
     assert report["ok"] is False
     assert any("Duplicate manifest path" in error for error in report["errors"])
     with pytest.raises(FileExistsError, match="Duplicate benchmark manifest path"):
-        pipeline._capture_target_state(
+        transactions._capture_target_state(
             target,
             manifest_name="benchmark_manifest.json",
         )

@@ -255,3 +255,27 @@ def test_context_contains_only_credential_presence(monkeypatch):
     assert capability["credentials"]["configured"] is True
     assert "sentinel-sensitive-value" not in json.dumps(capability)
     assert capability["planning"] == {"network": False, "writes": False}
+
+
+def test_plan_does_not_require_matplotlib_for_figures(tmp_path, monkeypatch):
+    import diffractscout.workflow.contracts as _contracts
+
+    cif = tmp_path / "sample.cif"
+    cif.write_text("data_s\n_cell_length_a 3.0\n", encoding="utf-8")
+    real_context = _contracts.context
+
+    def fake_context():
+        payload = real_context()
+        payload = {**payload, "dependencies": {**payload["dependencies"], "matplotlib": False}}
+        return payload
+
+    monkeypatch.setattr(_contracts, "context", fake_context)
+    plan = _contracts.plan_workflow(
+        {
+            "workflow": "analyze",
+            "inputs": [str(cif)],
+            "analysis": {"include_figures": True},
+        }
+    )
+    assert "matplotlib" not in plan["required_dependencies"]
+    assert not any(d.get("item") == "matplotlib" for d in plan["diagnostics"])

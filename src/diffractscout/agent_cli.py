@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
+from .storage.safety import loads_strict_json, redact_secrets
+
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
@@ -20,11 +22,11 @@ class _Parser(argparse.ArgumentParser):
 
 def error_payload(exc: Exception) -> dict[str, Any]:
     """Keep failures machine readable without echoing environment credentials."""
-    message = str(exc)
-    for key in ("MP_API_KEY", "MATERIALS_PROJECT_API_KEY"):
-        secret = os.environ.get(key)
-        if secret:
-            message = message.replace(secret, "[redacted]")
+    message = redact_secrets(
+        exc,
+        os.environ.get("MP_API_KEY"),
+        os.environ.get("MATERIALS_PROJECT_API_KEY"),
+    )
     return {"ok": False, "error": {"type": type(exc).__name__, "message": message}}
 
 
@@ -59,13 +61,13 @@ def load_request(source: str) -> tuple[dict[str, Any], Path]:
     """Read one object; relative paths in a file are relative to that file."""
     base_dir = Path.cwd()
     if source == "-":
-        payload = json.load(sys.stdin)
+        payload = loads_strict_json(sys.stdin.read(), source_name="workflow request")
     elif source.lstrip().startswith("{"):
-        payload = json.loads(source)
+        payload = loads_strict_json(source, source_name="workflow request")
     else:
         path = Path(source).expanduser().resolve()
         base_dir = path.parent
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        payload = loads_strict_json(path.read_bytes(), source_name="workflow request")
     if not isinstance(payload, dict):
         raise ValueError("A workflow request or batch manifest must be a JSON object.")
     return payload, base_dir

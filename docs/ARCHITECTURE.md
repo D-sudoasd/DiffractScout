@@ -7,10 +7,10 @@ DiffractScout represents candidate discovery, source acquisition, structural val
 ## Layers
 
 ```text
-CLI / Tk GUI / Python API
+CLI (`cli.py` / `console.py` / `presets.py`) / Tk GUI (`gui.py` + `desktop/`) / Python API
           │
           ▼
-pipeline.py — orchestration, diagnostics, staged output, rollback
+pipeline.py + storage/ (`safety.py`, `transactions.py`, `staging.py`) — orchestration, diagnostics, staged output, rollback
           │
    ┌──────┴─────────┐
    ▼                ▼
@@ -28,13 +28,13 @@ structure.py — CIF block, hash, cell, space group, occupancy, symmetry cross-c
 diffraction.py — absences, multiplicity, d/2θ/q/g, |F|², LP, resource guards, profile
            │
            ▼
-exporters.py — CSV/XLSX/provenance/diagnostics/SHA-256 manifest
+exporters.py + plotting/ (`raster.py`, `vector.py`) — CSV/XLSX/figures/provenance/diagnostics/SHA-256 manifest
            │
            ▼
 validation.py — strict independent bundle verification
 ```
 
-The GUI contains no separate numerical implementation. It creates `AnalysisSettings` and `DiscoverySettings`, calls the pipeline API, and renders returned diagnostics.
+The GUI contains no separate numerical implementation. `desktop/` organizes platform path/dialog helpers (`platform.py`), Tk form parsing (`forms.py`), scrollable containers (`scrollable.py`), startup error handling (`startup.py`), and workbook preview/copy guards (`excel_preview.py`), while `gui.py` creates `AnalysisSettings` and `DiscoverySettings`, calls the pipeline/workflow API, and renders returned diagnostics.
 
 `phase_cif.py` is a separate, explicit preparation path for symmetry-prototype
 acquisition and derived composition/lattice/site edits. It writes new CIFs;
@@ -42,13 +42,21 @@ ordinary analysis and discovery do not invoke it automatically. See the
 [API guide](API.md#symmetry-prototypes-and-explicit-cif-edits) for its inputs
 and provenance requirements.
 
-`gui_settings.py` validates and persists a versioned, explicit allowlist of
+`presets.py` (with `gui_settings.py` retained as a compatibility re-export
+facade) validates and persists a versioned, explicit allowlist of
 analysis controls. Presets exclude credentials, paths, overwrite authorization,
-and structure-specific elastic tensors. Excel presentation is separate from
+and structure-specific elastic tensors. `console.py` provides shared CLI stream
+configuration, result summaries, and exit-code mapping without creating import
+cycles between CLI entrypoints. Excel presentation is separate from
 row construction: `excel_styles.py` formats the existing canonical tables and
 `excel_overview.py` builds a navigable summary from those exported records.
 The CLI preset adapter uses that same validated parameter format and tracks
-explicit command-line options before merging them. `inspection.py` verifies an
+explicit command-line options before merging them. `plotting/` separates
+pure-Python SVG/PDF/EPS vector writers (`vector.py`) from bitmap and optional
+matplotlib raster rendering (`raster.py`). `storage/` centralizes shared
+reparse-point/secret-redaction/strict-JSON safety helpers (`safety.py`),
+transactional directory publication and stale-lock recovery (`transactions.py`),
+and input/sidecar staging (`staging.py`). `inspection.py` verifies an
 existing bundle and streams its tables to produce a compact report without
 running calculations or changing the bundle.
 

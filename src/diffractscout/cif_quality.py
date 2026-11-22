@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
+import tempfile
 from typing import Any
 import warnings
 
@@ -16,6 +17,7 @@ import gemmi
 import numpy as np
 import spglib
 
+from .storage.safety import publish_file_noreplace
 from .structure import load_structure, unit_cell_formula_weight_g_mol
 
 PHASE_NUMBERS = {"alpha": 194, "beta": 229, "alpha-double-prime": 63}
@@ -188,40 +190,54 @@ def normalize_prototype(source: Path, destination: Path, phase: str, *, host: st
     dataset = _dataset(cell)
     _check_topology(dataset, phase)
     restored = loaded.space_group_number == 1 and int(dataset.number) != 1
-    if restored:
-        standard_cell = (dataset.std_lattice, dataset.std_positions, dataset.std_types)
-        standard = _dataset(standard_cell)
-        _check_topology(standard, phase)
-        lengths = [float(np.linalg.norm(vector)) for vector in dataset.std_lattice]
-        angles = []
-        for first, second in ((1, 2), (0, 2), (0, 1)):
-            cosine = np.dot(dataset.std_lattice[first], dataset.std_lattice[second]) / (
-                lengths[first] * lengths[second]
-            )
-            angles.append(float(np.degrees(np.arccos(np.clip(cosine, -1, 1)))))
-        small = gemmi.SmallStructure()
-        small.cell = gemmi.UnitCell(*lengths, *angles)
-        small.spacegroup_hm = gemmi.find_spacegroup_by_number(PHASE_NUMBERS[phase]).xhm()
-        for orbit in sorted(set(standard.equivalent_atoms)):
-            index = list(standard.equivalent_atoms).index(orbit)
-            for element, occupancy in fingerprints[int(dataset.std_types[index])]:
-                site = gemmi.SmallStructure.Site()
-                site.element = gemmi.Element(element)
-                site.type_symbol = element
-                site.label = f"{element}{len(small.sites) + 1}"
-                site.occ = occupancy
-                site.fract = gemmi.Fractional(
-                    *[float(value) for value in dataset.std_positions[index]]
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        prefix=f".{destination.stem}-",
+        suffix=".cif",
+        dir=destination.parent,
+        delete=False,
+    ) as stream:
+        temp_path = Path(stream.name)
+    try:
+        if restored:
+            standard_cell = (dataset.std_lattice, dataset.std_positions, dataset.std_types)
+            standard = _dataset(standard_cell)
+            _check_topology(standard, phase)
+            lengths = [float(np.linalg.norm(vector)) for vector in dataset.std_lattice]
+            angles = []
+            for first, second in ((1, 2), (0, 2), (0, 1)):
+                cosine = np.dot(dataset.std_lattice[first], dataset.std_lattice[second]) / (
+                    lengths[first] * lengths[second]
                 )
-                small.add_site(site)
-        write_clean_model(
-            small,
-            destination,
-            details="Symmetry restored from fully enumerated P1 atoms using spglib; source CIF archived separately. Source lattice is a prototype, not a target-alloy measurement.",
-        )
-    else:
-        destination.write_bytes(source.read_bytes())
-    validated = validate_phase_model(destination, phase, host=host)
+                angles.append(float(np.degrees(np.arccos(np.clip(cosine, -1, 1)))))
+            small = gemmi.SmallStructure()
+            small.cell = gemmi.UnitCell(*lengths, *angles)
+            small.spacegroup_hm = gemmi.find_spacegroup_by_number(PHASE_NUMBERS[phase]).xhm()
+            for orbit in sorted(set(standard.equivalent_atoms)):
+                index = list(standard.equivalent_atoms).index(orbit)
+                for element, occupancy in fingerprints[int(dataset.std_types[index])]:
+                    site = gemmi.SmallStructure.Site()
+                    site.element = gemmi.Element(element)
+                    site.type_symbol = element
+                    site.label = f"{element}{len(small.sites) + 1}"
+                    site.occ = occupancy
+                    site.fract = gemmi.Fractional(
+                        *[float(value) for value in dataset.std_positions[index]]
+                    )
+                    small.add_site(site)
+            write_clean_model(
+                small,
+                temp_path,
+                details="Symmetry restored from fully enumerated P1 atoms using spglib; source CIF archived separately. Source lattice is a prototype, not a target-alloy measurement.",
+            )
+        else:
+            temp_path.write_bytes(source.read_bytes())
+        validated = validate_phase_model(temp_path, phase, host=host)
+        if not publish_file_noreplace(temp_path, destination):
+            raise FileExistsError(f"Refusing to overwrite {destination}.")
+    finally:
+        temp_path.unlink(missing_ok=True)
     return {
         "symmetry_restored_from_p1": restored,
         "symprec_A": SYMMETRY_TOLERANCE_A,

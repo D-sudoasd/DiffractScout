@@ -133,6 +133,7 @@ ignore = ["E501"]
 [tool.coverage.run]
 omit = [
   "src/diffractscout/gui.py",
+  "src/diffractscout/desktop/scrollable.py",
   "src/diffractscout/__main__.py",
   "src/diffractscout/compat/cif2peaks/gui.py",
   "src/diffractscout/compat/phasescout/app.py",

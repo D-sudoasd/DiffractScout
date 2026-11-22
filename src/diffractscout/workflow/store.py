@@ -5,44 +5,21 @@ import contextlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
-from ..pipeline import _reject_reparse_components
+from ..storage.safety import (
+    process_is_alive as _process_is_alive,
+    reject_reparse_components as _reject_reparse_components,
+)
 from ..utils import utc_now_iso, write_json
 
 TERMINAL = {"completed", "partial", "failed", "blocked", "cancelled", "interrupted"}
 
 
 def process_alive(pid: int) -> bool:
-    """Distinguish an exited worker from a retained Windows process handle."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel.WaitForSingleObject.restype = wintypes.DWORD
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
-        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not handle:
-            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
-        try:
-            return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0 means exited
-        finally:
-            kernel.CloseHandle(handle)
-    # Linux zombie processes still answer kill(pid, 0), but cannot own a task.
-    stat_file = Path(f"/proc/{pid}/stat")
-    try:
-        if stat_file.exists() and stat_file.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            return False
-    except (OSError, IndexError):
-        pass
-    from ..pipeline import _process_is_alive
+    """Distinguish an exited worker from a retained Windows or zombie POSIX handle."""
     return _process_is_alive(pid)
 
 
@@ -61,6 +38,15 @@ def job_path(workspace: str | Path | None, run_id: str) -> Path:
 
 
 def read_json(path: Path) -> Any:
+    if os.name == "nt":
+        for attempt in range(20):
+            _reject_reparse_components(path, label="workflow record")
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(min(0.025, 0.005 * (attempt + 1)))
     _reject_reparse_components(path, label="workflow record")
     return json.loads(path.read_text(encoding="utf-8"))
 

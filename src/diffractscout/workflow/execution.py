@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from ..models import DiagnosticRecord
 from ..pipeline import _analyze_paths
+from ..storage.safety import safe_spreadsheet_text
 from ..utils import sha256_file, to_jsonable, write_json
 from .checkpoints import fingerprint, load_analysis, publish_checkpoint, save_analysis, verify_checkpoint
 
@@ -159,11 +161,11 @@ class Execution:
         sheet.append(["Phase", "hkl", "2theta (deg)", "d (Angstrom)"])
         with (staging / "peak_reference.csv").open(encoding="utf-8-sig", newline="") as stream:
             for row in csv.DictReader(stream):
-                phase = row["phase_name"]
-                if phase.startswith(("=", "+", "-", "@")):
-                    phase = "'" + phase
-                sheet.append([phase, row.get("family_label") or f"({row['h']} {row['k']} {row['l']})",
-                              float(row["two_theta_deg"]), float(row["d_spacing_A"])])
+                phase = safe_spreadsheet_text(row["phase_name"])
+                label = safe_spreadsheet_text(
+                    row.get("family_label") or f"({row['h']} {row['k']} {row['l']})"
+                )
+                sheet.append([phase, label, float(row["two_theta_deg"]), float(row["d_spacing_A"])])
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         for cell in sheet[1]:
@@ -175,8 +177,24 @@ class Execution:
             for cell in row:
                 cell.number_format = "0.000000"
         path = staging / "peak_table.xlsx"
-        workbook.save(path)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{path.stem}-",
+                suffix=".xlsx",
+                dir=staging,
+                delete=False,
+            ) as stream:
+                temp_path = Path(stream.name)
+            workbook.save(temp_path)
+            os.replace(temp_path, path)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
-        manifest["files"].append({"path": path.name, "sha256": sha256_file(path),
-                                  "size_bytes": path.stat().st_size, "role": "tabular_result"})
+        files = [entry for entry in manifest.get("files", []) if entry.get("path") != path.name]
+        files.append({"path": path.name, "sha256": sha256_file(path),
+                      "size_bytes": path.stat().st_size, "role": "tabular_result"})
+        manifest["files"] = files
         write_json(staging / "manifest.json", manifest)

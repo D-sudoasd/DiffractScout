@@ -578,3 +578,86 @@ def test_cli_scaffold_and_missing_key(tmp_path: Path, monkeypatch: pytest.Monkey
         == 2
     )
     assert not destination.exists()
+
+
+def test_parse_float_rejects_zero_denominator() -> None:
+    import diffractscout.phase_cif as _phase_cif
+
+    try:
+        _phase_cif._parse_float("1/0")
+    except ValueError as exc:
+        assert "zero denominator" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for 1/0")
+
+
+def test_quote_cif_handles_mixed_quotes_via_gemmi_roundtrip() -> None:
+    import gemmi as _gemmi
+    import diffractscout.phase_cif as _phase_cif
+
+    value = "alpha'beta\"gamma"
+    quoted = _phase_cif._quote_cif(value)
+    doc = _gemmi.cif.Document()
+    block = doc.add_new_block("test")
+    block.set_pair("_note", quoted)
+    reparsed = _gemmi.cif.read_string(doc.as_string()).sole_block()
+    assert _gemmi.cif.as_string(reparsed.find_value("_note")) == value
+
+
+def test_symmetry_constrained_lattice_ties_rhombohedral_r_axes(tmp_path) -> None:
+    import diffractscout.phase_cif as _phase_cif
+
+    cif = tmp_path / "rhombo.cif"
+    cif.write_text(
+        "\n".join(
+            [
+                "data_r",
+                "_space_group_name_H-M_alt 'R -3 m :R'",
+                "_space_group_IT_number 166",
+                "_cell_length_a 3.0",
+                "_cell_length_b 3.0",
+                "_cell_length_c 3.0",
+                "_cell_angle_alpha 60.0",
+                "_cell_angle_beta 60.0",
+                "_cell_angle_gamma 60.0",
+                "loop_",
+                "_atom_site_label",
+                "_atom_site_type_symbol",
+                "_atom_site_fract_x",
+                "_atom_site_fract_y",
+                "_atom_site_fract_z",
+                "Ti1 Ti 0 0 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    lattice, implied = _phase_cif._symmetry_constrained_lattice(
+        cif, {"a": 3.1, "b": None, "c": None, "alpha": None, "beta": None, "gamma": None}
+    )
+    assert lattice["a"] == 3.1
+    assert lattice["b"] == 3.1
+    assert lattice["c"] == 3.1
+    assert set(implied) == {"b", "c"}
+
+
+def test_normalize_prototype_leaves_no_destination_when_validation_fails(
+    tmp_path, monkeypatch
+) -> None:
+    import diffractscout.cif_quality as _cif_quality
+
+    dest = tmp_path / "dest" / "beta.cif"
+
+    def fail_validate(*_args, **_kwargs):
+        raise ValueError("synthetic validation failure")
+
+    monkeypatch.setattr(_cif_quality, "validate_phase_model", fail_validate)
+    try:
+        _cif_quality.normalize_prototype(HCP, dest, "alpha")
+    except ValueError as exc:
+        assert "synthetic validation failure" in str(exc)
+    else:
+        raise AssertionError("Expected validation failure")
+    assert not dest.exists()
+    if dest.parent.exists():
+        assert list(dest.parent.glob(".*")) == []

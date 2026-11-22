@@ -262,11 +262,12 @@ def _matrix_from_payload(payload: dict[str, Any]) -> tuple[np.ndarray | None, st
         matrix = _as_6x6(payload.get(key))
         if matrix is not None:
             return matrix, key, warnings
-    downstream = payload.get("cif2peaks") or payload.get("diffractscout")
-    if isinstance(downstream, dict):
-        matrix = _as_6x6(downstream.get("stiffness_GPa"))
-        if matrix is not None:
-            return matrix, f"{('cif2peaks' if 'cif2peaks' in payload else 'diffractscout')}.stiffness_GPa", warnings
+    for provider_key in ("diffractscout", "cif2peaks"):
+        downstream = payload.get(provider_key)
+        if isinstance(downstream, dict):
+            matrix = _as_6x6(downstream.get("stiffness_GPa"))
+            if matrix is not None:
+                return matrix, f"{provider_key}.stiffness_GPa", warnings
     tensor = payload.get("elastic_tensor")
     if isinstance(tensor, dict):
         matrix = _as_6x6(tensor.get("ieee_format"))
@@ -385,7 +386,7 @@ def elastic_tensor_from_payload(payload: dict[str, Any], *, path: Path | None = 
         tensor.warnings = [*warnings, *tensor.warnings]
         if tensor.status == "valid":
             tensor.status = "valid_with_warnings"
-    if status == "frame_transform_required":
+    if status == "frame_transform_required" and tensor.status != "invalid":
         tensor.warnings = [
             "A numerical tensor is present, but a coordinate rotation is required before "
             "hkl-resolved properties can be evaluated.",
@@ -493,24 +494,13 @@ _ELASTICITY_NO_DATA_STATUSES = frozenset(
 )
 
 
-def load_elastic_tensor_for_cif(
-    path: str | Path,
-    cif_path: str | Path,
+def _evaluate_elastic_payload(
+    payload: dict[str, Any],
+    source: Path,
+    cif: Path,
     *,
     expected_material_id: str = "",
 ) -> tuple[ElasticTensor | None, str, str]:
-    """Load a sidecar only when its explicit pairing matches the CIF.
-
-    The status/error pair is intentionally returned alongside the tensor so a
-    caller can keep ``DownloadArtifact`` and diagnostics consistent when a
-    sidecar is unreadable, mismatched, or numerically invalid.
-    """
-
-    source = Path(path)
-    cif = Path(cif_path)
-    payload, error = _read_payload(source)
-    if payload is None:
-        return None, "elasticity_query_failed", error
     matched, explicit, reason = _payload_pairing(payload, cif)
     if explicit and not matched:
         return None, "invalid", reason
@@ -541,6 +531,32 @@ def load_elastic_tensor_for_cif(
         "invalid",
         payload_error
         or f"Elasticity sidecar {source.name} does not contain a usable numeric 6x6 tensor.",
+    )
+
+
+def load_elastic_tensor_for_cif(
+    path: str | Path,
+    cif_path: str | Path,
+    *,
+    expected_material_id: str = "",
+) -> tuple[ElasticTensor | None, str, str]:
+    """Load a sidecar only when its explicit pairing matches the CIF.
+
+    The status/error pair is intentionally returned alongside the tensor so a
+    caller can keep ``DownloadArtifact`` and diagnostics consistent when a
+    sidecar is unreadable, mismatched, or numerically invalid.
+    """
+
+    source = Path(path)
+    cif = Path(cif_path)
+    payload, error = _read_payload(source)
+    if payload is None:
+        return None, "elasticity_query_failed", error
+    return _evaluate_elastic_payload(
+        payload,
+        source,
+        cif,
+        expected_material_id=expected_material_id,
     )
 
 
@@ -581,17 +597,19 @@ def normalize_elasticity_sidecar(
 ) -> tuple[str, str]:
     """Validate and rewrite a copied sidecar for its committed CIF basename."""
 
-    tensor, status, error = load_elastic_tensor_for_cif(
-        source_path,
-        cif_path,
+    source = Path(source_path)
+    payload, read_error = _read_payload(source)
+    if payload is None:
+        return "elasticity_query_failed", read_error
+    tensor, status, error = _evaluate_elastic_payload(
+        payload,
+        source,
+        Path(cif_path),
         expected_material_id=expected_material_id,
     )
     del tensor
     if status in _ELASTICITY_FAILURE_STATUSES:
         return status, error
-    payload, read_error = _read_payload(Path(source_path))
-    if payload is None:
-        return "elasticity_query_failed", read_error
     _rewrite_sidecar_pairing(payload, committed_cif_name)
     try:
         write_json(destination_path, payload)
@@ -761,10 +779,15 @@ def discover_elastic_tensor(cif_path: str | Path) -> ElasticTensor | None:
             return tensor
         status = str(payload.get("status") or "").strip().lower()
         provenance = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
+        if status == "elasticity_query_failed":
+            payload_error = str(payload.get("error") or "").strip()
+            return _invalid_tensor(
+                payload_error or f"Elasticity query failed for sidecar {exact.name}.",
+                path=exact,
+            )
         if provenance.get("numerical_cij") is False or status in {
             "no_elasticity_data",
             "no_elastic_tensor",
-            "elasticity_query_failed",
             "not_available",
         }:
             return None

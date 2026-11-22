@@ -189,3 +189,48 @@ def test_unicode_png_title_is_ascii_safe_when_matplotlib_is_unavailable(
     assert path.is_file()
     assert b"Theoretical powder XRD" in payload
     assert "铝合金".encode("utf-8") not in payload
+
+
+def test_svg_viewbox_matches_72dpi_points_and_tif_tiff_deduplicates(
+    demo_inputs: Path, tmp_path: Path
+) -> None:
+    svg_path = tmp_path / "scaled.svg"
+    export_xrd_pattern_svg(
+        svg_path,
+        two_theta_grid=np.linspace(10.0, 40.0, 50),
+        intensity_profile=np.linspace(1.0, 100.0, 50),
+        title="ViewBox Test",
+        preset_name="publication",
+    )
+    svg_text = svg_path.read_text(encoding="utf-8")
+    # 3.500in * 72 = 252.00, 2.550in * 72 = 183.60
+    assert 'viewBox="0 0 252.00 183.60"' in svg_text
+
+    result = analyze_cifs(
+        [demo_inputs],
+        tmp_path / "bundle",
+        settings=AnalysisSettings(include_elasticity=False, include_figures=False),
+        include_excel=False,
+    )
+    written = export_phase_figures(
+        result.analyses[0],
+        tmp_path / "dedup-figs",
+        formats=("tif", "tiff"),
+    )
+    assert len(written) == 1
+    assert written[0].suffix == ".tif"
+
+
+def test_pdf_rotates_ylabel_and_escapes_newlines_in_title(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "rotated.pdf"
+    export_xrd_pattern_pdf(
+        pdf_path,
+        two_theta_grid=np.linspace(10.0, 40.0, 20),
+        intensity_profile=np.linspace(1.0, 50.0, 20),
+        title="Line1\nLine2",
+    )
+    raw = pdf_path.read_bytes().decode("latin-1")
+    assert "0 1 -1 0 12" in raw
+    assert "Tm (Intensity \\(a.u.\\)) Tj" in raw
+    assert "% Title: Line1 Line2" in raw
+    assert "(Line1\\nLine2)" in raw

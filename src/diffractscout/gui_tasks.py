@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import queue
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,8 +42,12 @@ if ttk is not None:
             self._messages: queue.Queue = queue.Queue()
             self._closed = False
             self._refreshing = False
+            self._thread_lock = threading.Lock()
+            self._threads: set[threading.Thread] = set()
             self._generation = 0
             self._workspace_identity: Path | None = None
+            self._last_refresh_at = 0.0
+            self._last_details_text: str | None = None
             self._jobs: dict[str, dict] = {}
             self._follow: set[str] = set()
             self._opening: set[str] = set()
@@ -131,16 +137,23 @@ if ttk is not None:
             self._targets.append((button, key))
             return button
 
-        def _background(self, kind: str, function: Callable) -> None:
+        def _background(self, kind: str, function: Callable, *, item_id: str | None = None) -> None:
             messages, generation = self._messages, self._generation
+            threads, thread_lock = self._threads, self._thread_lock
 
             def work() -> None:
                 try:
                     messages.put((generation, kind, function()))
                 except Exception as exc:
-                    messages.put((generation, "error", str(exc)))
+                    messages.put((generation, "error", (kind, item_id, str(exc))))
+                finally:
+                    with thread_lock:
+                        threads.discard(threading.current_thread())
 
-            threading.Thread(target=work, daemon=True, name="workflow-desktop-monitor").start()
+            thread = threading.Thread(target=work, daemon=True, name="workflow-desktop-monitor")
+            with thread_lock:
+                threads.add(thread)
+            thread.start()
 
         def workspace_path(self) -> Path:
             path = Path(self.workspace.get()).expanduser().absolute()
@@ -148,6 +161,8 @@ if ttk is not None:
                 self._workspace_identity = path
                 self._generation += 1
                 self._refreshing = False
+                self._last_refresh_at = 0.0
+                self._last_details_text = None
                 self._follow.clear()
                 self._opening.clear()
                 self._summaries.clear()
@@ -193,23 +208,28 @@ if ttk is not None:
             if self._refreshing or self._closed:
                 return
             self._refreshing = True
+            self._last_refresh_at = time.monotonic()
             self._background("jobs", lambda: workflow_api().list_jobs(workspace=workspace))
 
         def selected(self) -> str | None:
-            return next(iter(self.tree.selection()), None)
+            try:
+                return next(iter(self.tree.selection()), None)
+            except tk.TclError:
+                return None
 
         def resume(self) -> None:
             run_id = self.selected()
             if run_id:
                 workspace, api_key = self.workspace_path(), self._api_key() or None
                 self._background("submitted", lambda: workflow_api().resume_job(
-                    run_id, workspace=workspace, background=True, api_key=api_key))
+                    run_id, workspace=workspace, background=True, api_key=api_key), item_id=run_id)
 
         def cancel(self) -> None:
             run_id = self.selected()
             if run_id:
                 workspace = self.workspace_path()
-                self._background("cancelled", lambda: workflow_api().cancel_job(run_id, workspace=workspace))
+                self._background("cancelled", lambda: workflow_api().cancel_job(
+                    run_id, workspace=workspace), item_id=run_id)
 
         def open_selected(self) -> None:
             run_id = self.selected()
@@ -221,7 +241,7 @@ if ttk is not None:
             if run_id:
                 workspace = self.workspace_path()
                 self._background("folder", lambda: workflow_api().get_result(
-                    run_id, workspace=workspace, verify=True))
+                    run_id, workspace=workspace, verify=True), item_id=run_id)
 
         def _open(self, run_id: str) -> None:
             if run_id in self._opening:
@@ -238,21 +258,31 @@ if ttk is not None:
                           if job.get("workflow") not in {"fetch", "adapt"} else None)
                 return run_id, result, summary
 
-            self._background("result", work)
+            self._background("result", work, item_id=run_id)
+
+        def _state_text(self, state: object) -> str:
+            raw = str(state or "")
+            key = "task_state_" + raw
+            text = self._t(key)
+            return raw if text == key else text
 
         def _select(self, _event: Any = None) -> None:
+            if self._closed:
+                return
             run_id = self.selected()
             job = self._jobs.get(run_id or "", {})
             state = job.get("state")
-            self.resume_button.configure(state="normal" if state in RESUMABLE_STATES else "disabled")
-            self.cancel_button.configure(state="normal" if state in ACTIVE_STATES else "disabled")
-            self.open_button.configure(state="normal" if state in {"completed", "partial"} else "disabled")
-            self.folder_button.configure(state="normal" if state in {"completed", "partial"} else "disabled")
-            self.details.configure(state="normal")
-            self.details.delete("1.0", "end")
+            try:
+                self.resume_button.configure(state="normal" if state in RESUMABLE_STATES else "disabled")
+                self.cancel_button.configure(state="normal" if state in ACTIVE_STATES else "disabled")
+                self.open_button.configure(state="normal" if state in {"completed", "partial"} else "disabled")
+                self.folder_button.configure(state="normal" if state in {"completed", "partial"} else "disabled")
+            except tk.TclError:
+                return
+            details_text = ""
             if job:
                 lines = [f"{job.get('name') or run_id}  [{run_id}]",
-                         f"{self._t('tasks_state')}: {self._t('task_state_' + str(state))}   "
+                         f"{self._t('tasks_state')}: {self._state_text(state)}   "
                          f"{self._t('tasks_stage')}: {self._stage_text(job.get('stage', ''))}"]
                 for diagnostic in job.get("diagnostics", []):
                     fields = diagnostic.get("missing_fields") or []
@@ -273,8 +303,17 @@ if ttk is not None:
                 for event in self._events.get(run_id, {}).get("events", []):
                     lines.append(" | ".join(str(event[key]) for key in
                                           ("time", "event", "stage", "item", "message") if key in event))
-                self.details.insert("1.0", "\n".join(lines))
-            self.details.configure(state="disabled")
+                details_text = "\n".join(lines)
+            if details_text != self._last_details_text:
+                try:
+                    self.details.configure(state="normal")
+                    self.details.delete("1.0", "end")
+                    if details_text:
+                        self.details.insert("1.0", details_text)
+                    self.details.configure(state="disabled")
+                    self._last_details_text = details_text
+                except tk.TclError:
+                    return
 
         def _stage_text(self, stage: str) -> str:
             key = "task_stage_" + stage
@@ -285,26 +324,31 @@ if ttk is not None:
             workspace = self.workspace_path()
             cursor = self._event_cursors.get(run_id, 0)
             self._background("events", lambda: (run_id, workflow_api().read_events(
-                run_id, workspace=workspace, after=cursor, limit=100)))
+                run_id, workspace=workspace, after=cursor, limit=100)), item_id=run_id)
 
         def _render(self) -> None:
-            selection = self.selected()
-            present = set(self.tree.get_children())
-            for run_id, job in self._jobs.items():
-                state = str(job.get("state", ""))
-                counts = f"{job.get('completed_items', 0)} / {job.get('total_items', '—')}"
-                values = (job.get("name") or run_id, self._t("task_state_" + state),
-                          self._stage_text(job.get("stage", "")), counts)
-                if run_id in present:
-                    self.tree.item(run_id, values=values)
-                    present.remove(run_id)
-                else:
-                    self.tree.insert("", "end", iid=run_id, values=values)
-            for run_id in present:
-                self.tree.delete(run_id)
-            if selection in self._jobs:
-                self.tree.selection_set(selection)
-            self._select()
+            if self._closed:
+                return
+            try:
+                selection = self.selected()
+                present = set(self.tree.get_children())
+                for run_id, job in self._jobs.items():
+                    state = str(job.get("state", ""))
+                    counts = f"{job.get('completed_items', 0)} / {job.get('total_items', '—')}"
+                    values = (job.get("name") or run_id, self._state_text(state),
+                              self._stage_text(job.get("stage", "")), counts)
+                    if run_id in present:
+                        self.tree.item(run_id, values=values)
+                        present.remove(run_id)
+                    else:
+                        self.tree.insert("", "end", iid=run_id, values=values)
+                for run_id in present:
+                    self.tree.delete(run_id)
+                if selection in self._jobs:
+                    self.tree.selection_set(selection)
+                self._select()
+            except tk.TclError:
+                return
 
         def refresh_language(self) -> None:
             for widget, key in self._targets:
@@ -312,6 +356,7 @@ if ttk is not None:
             for column in ("name", "state", "stage", "counts"):
                 self.tree.heading(column, text=self._t("tasks_" + column))
             self.message.set(self._t("tasks_hint"))
+            self._last_details_text = None
             self._render()
 
         def _poll(self) -> None:
@@ -325,15 +370,25 @@ if ttk is not None:
                 if generation != self._generation:
                     continue
                 if kind == "error":
-                    self._refreshing = False
-                    self._opening.clear()
-                    self.message.set(self._t("tasks_error", error=payload))
+                    if isinstance(payload, tuple) and len(payload) == 3:
+                        err_kind, err_item, err_text = payload
+                    else:
+                        err_kind, err_item, err_text = "", None, str(payload)
+                    if err_kind in {"", "jobs"}:
+                        self._refreshing = False
+                    if err_kind == "" and err_item is None:
+                        self._opening.clear()
+                    elif err_kind == "result" and err_item is not None:
+                        self._opening.discard(err_item)
+                    if err_kind != "events":
+                        self.message.set(self._t("tasks_error", error=err_text))
                 elif kind == "jobs":
                     self._refreshing = False
                     self._jobs = {job["run_id"]: job for job in payload}
                     self._render()
-                    if self.selected():
-                        self._read_events(self.selected())
+                    selected_id = self.selected()
+                    if selected_id:
+                        self._read_events(selected_id)
                     for run_id in self._follow.copy():
                         state = self._jobs.get(run_id, {}).get("state")
                         if state in {"completed", "partial"}:
@@ -347,8 +402,11 @@ if ttk is not None:
                     if kind == "submitted":
                         self._follow.add(run_id)
                     self._render()
-                    self.tree.selection_set(run_id)
-                    self.tree.see(run_id)
+                    try:
+                        self.tree.selection_set(run_id)
+                        self.tree.see(run_id)
+                    except tk.TclError:
+                        pass
                     self._select()
                     self.message.set(self._t("tasks_saved", run_id=run_id))
                 elif kind == "result":
@@ -374,10 +432,49 @@ if ttk is not None:
                     self._events[run_id] = {"events": (previous + events.get("events", []))[-100:]}
                     if run_id == self.selected():
                         self._select()
-            self.refresh()
-            self._after_id = self.after(1000, self._poll)
+            active = (
+                any(job.get("state") in ACTIVE_STATES for job in self._jobs.values())
+                or bool(self._follow)
+            )
+            if self._last_refresh_at == 0.0 or (
+                active and (time.monotonic() - self._last_refresh_at) >= 1.5
+            ):
+                self.refresh()
+            try:
+                self._after_id = self.after(150, self._poll)
+            except tk.TclError:
+                self._after_id = None
+
+        def wait_background(self, timeout: float = 0.5) -> None:
+            deadline = time.monotonic() + max(0.0, timeout)
+            current = threading.current_thread()
+            while True:
+                with self._thread_lock:
+                    pending = [t for t in self._threads if t.is_alive() and t is not current]
+                if not pending:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pending[0].join(timeout=remaining)
 
         def _destroyed(self, event: Any) -> None:
             if event.widget is self:
                 self._closed = True
-                self.after_cancel(self._after_id)
+                if getattr(self, "_after_id", None) is not None:
+                    try:
+                        self.after_cancel(self._after_id)
+                    except (tk.TclError, AttributeError):
+                        pass
+                    self._after_id = None
+                self.wait_background(timeout=0.5)
+                self._targets.clear()
+                self._summaries.clear()
+                self._events.clear()
+                self._event_cursors.clear()
+                self._follow.clear()
+                self._opening.clear()
+                self._on_result = lambda _res: None
+                self._api_key = lambda: ""
+                if threading.current_thread() is threading.main_thread():
+                    gc.collect()

@@ -518,3 +518,34 @@ def test_gui_constructor_failure_returns_actionable_exit_code(
     error = capsys.readouterr().err
     assert error.startswith("ERROR: Could not start the DiffractScout GUI:")
     assert "Traceback" not in error
+
+
+def test_cli_prepare_cifs_offline_ignores_mp_api_key_and_redacts_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import diffractscout.initial_cifs as initial_cifs
+
+    captured: dict[str, object] = {}
+
+    def fake_prepare_cifs(*_args: object, **kwargs: object) -> object:
+        captured.update(kwargs)
+        raise RuntimeError("upstream error with secret-xyz-123")
+
+    monkeypatch.setenv("MP_API_KEY", "secret-xyz-123")
+    monkeypatch.setattr(initial_cifs, "prepare_cifs", fake_prepare_cifs)
+    code = main(
+        [
+            "prepare-cifs",
+            "Ti",
+            "-o",
+            str(tmp_path / "prep"),
+            "--offline",
+            "--phase",
+            "beta",
+        ]
+    )
+    assert code == 2
+    assert captured["api_key"] is None
+    err = capsys.readouterr().err
+    assert "[redacted]" in err
+    assert "secret-xyz-123" not in err

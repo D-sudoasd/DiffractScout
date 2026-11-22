@@ -72,7 +72,7 @@ _GEOMETRY_HEADERS = {
     "cell_volume_A3",
     "wavelength_A",
     "energy_keV",
-    "d間距_Å",
+    "d间距_Å",
     "θ_deg",
     "2θ_当前_deg",
     "2θ_CuKa_deg",
@@ -102,7 +102,6 @@ _INTENSITY_HEADERS = {
     "structure_factor_sq",
     "mean_structure_factor_sq_per_multiplicity",
     "mean_structure_factor_abs_per_multiplicity",
-    "relative_intensity",
     "相对强度_相内max100",
     "强度排序_相内",
     "强度_含LP",
@@ -271,7 +270,7 @@ def number_format_for_header(header: str) -> str | None:
     """Choose a display format by field meaning without changing stored values."""
 
     name = _canonical_header(header)
-    if name in _INTEGER_HEADERS or name.endswith("_count") or name.endswith("_number"):
+    if name in _INTEGER_HEADERS or name.endswith(("_count", "_number")):
         return "0"
     if name in _PERCENT_SCALE_HEADERS:
         # Values already use a 0–100 scale; Excel's percent format would multiply by 100.
@@ -284,7 +283,7 @@ def number_format_for_header(header: str) -> str | None:
         return "0.000E+00"
     if name.startswith("C") and re.fullmatch(r"C[1-6][1-6]_GPa", name):
         return "0.000"
-    if name in _FOUR_DECIMAL_HEADERS or name.endswith("_A") or name.endswith("_invA"):
+    if name in _FOUR_DECIMAL_HEADERS or name.endswith(("_A", "_invA")):
         return "0.0000"
     return None
 

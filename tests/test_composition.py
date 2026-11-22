@@ -165,3 +165,17 @@ def test_subsystem_order_limit() -> None:
     assert len(systems) == 10
     assert "Al-Ti" in systems
     assert all(system.count("-") <= 1 for system in systems)
+
+
+def test_formula_containing_tc4_element_is_allowed_while_bogus_aliases_reject() -> None:
+    assert set(parse_composition_text("Tc4O7").elements) == {"Tc", "O"}
+    assert set(parse_composition_text("Fe2Tc4").elements) == {"Fe", "Tc"}
+    with pytest.raises(ValueError, match="non-standalone alias"):
+        parse_composition_text("Qx2Tc4")
+
+
+def test_hyphenated_percent_and_formula_spans_map_cleanly() -> None:
+    parsed = parse_composition_text("Cu-Al-Fe-Ni-V-Nb Cr50 wt% Mo3Si")
+    assert {"Cu", "Al", "Fe", "Ni", "V", "Nb", "Cr", "Mo", "Si"}.issubset(
+        set(parsed.elements)
+    )
