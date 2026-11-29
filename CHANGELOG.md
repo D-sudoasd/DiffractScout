@@ -6,6 +6,11 @@ All notable changes are recorded here. The project follows semantic versioning a
 
 ### Added
 
+- Python and JSON workflow callers can set `compute_profile=False` for
+  indexed reflection tables when pattern and figure exports are disabled.
+  This skips continuous-profile sampling and its workload limits while
+  preserving the discrete reflections and their intensity channels.
+
 - Durable scientific jobs shared by the JSON `agent` CLI, Python workflow
   service, optional local stdio MCP tools and bilingual desktop Tasks page.
   Supports existing discovery, CIF preparation/adaptation, diffraction,

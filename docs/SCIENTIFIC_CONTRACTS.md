@@ -189,6 +189,13 @@ The current implementation does not infer or fit:
 
 ## 5. Display profile
 
+With `compute_profile=False`, an indexed reference contains the same discrete
+reflections, intensities, ranks and normalization as a run that samples a
+continuous display profile. Pattern and figure exports must be disabled.
+The profile arrays have zero samples and `profile_sampled_two_theta_range_deg`
+is null. Reflection-search limits still apply. By default the continuous
+profile is computed, including when only its export is disabled.
+
 Each discrete line is broadened with the selected `profile_model`: `pseudo_voigt`,
 `gaussian`, or `lorentzian`. For `pseudo_voigt`, the line profile is
 

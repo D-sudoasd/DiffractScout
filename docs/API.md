@@ -102,6 +102,12 @@ for diagnostic in result.diagnostics:
 
 It returns a `PipelineResult`. An invalid phase can be recorded in `diagnostics` while other phases complete. CLI exit status is `0` when all analyzable items complete, `3` when a usable bundle contains error diagnostics for one or more items, and `2` when no phase is analyzable or a fatal input/configuration error occurs.
 
+To build an indexed reflection table without sampling a continuous profile,
+set `compute_profile=False`, `include_patterns=False` and `include_figures=False`
+in `AnalysisSettings`. The returned `PhaseAnalysis.two_theta_grid` and
+`intensity_profile` are empty arrays. The default `compute_profile=True`
+keeps these arrays available even when their file exports are disabled.
+
 ## Python quick export
 
 ```python
