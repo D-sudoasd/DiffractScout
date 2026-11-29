@@ -90,6 +90,8 @@ class AnalysisSettings:
     figure_preset: str = "publication"
     export_lab_views: bool = True
     include_patterns: bool = True
+    # Keep the in-memory profile by default, even when its export is disabled.
+    compute_profile: bool = True
 
 
 @dataclass(frozen=True)

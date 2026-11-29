@@ -239,6 +239,10 @@ def validate_analysis_settings(settings: AnalysisSettings) -> None:
             f"Unknown pattern_axis {settings.pattern_axis!r}; "
             f"choose one of: {', '.join(sorted(PATTERN_AXES))}."
         )
+    if not isinstance(settings.compute_profile, bool):
+        raise ValueError("compute_profile must be a boolean.")
+    if not settings.compute_profile and (settings.include_patterns or settings.include_figures):
+        raise ValueError("Pattern and figure exports require compute_profile=True.")
     for name in ("d_min_A", "d_max_A"):
         value = getattr(settings, name)
         if value is None:
@@ -481,7 +485,7 @@ def simulate_powder_pattern(
     ) and effective_window is None
     # Narrow 2θ by Bragg intersection with optional d bounds, then filter by d.
     settings = apply_d_range_to_settings(settings)
-    point_count = _profile_point_count(settings)
+    point_count = _profile_point_count(settings) if settings.compute_profile else 0
     if point_count > settings.max_profile_points:
         raise ValueError(
             f"Profile grid would contain {point_count:,} points, exceeding max_profile_points="
@@ -715,27 +719,27 @@ def simulate_powder_pattern(
             "explicit resource limits."
         )
     profile = np.zeros_like(grid)
-    for item in reflections:
-        if np.isfinite(item.intensity_with_lp):
-            profile += item.intensity_with_lp * _peak_profile(
-                grid,
-                item.two_theta_deg,
-                settings.fwhm_deg,
-                settings,
-            )
-    if profile.size and float(np.max(profile)) > 0:
-        profile = profile / float(np.max(profile)) * 100.0
+    if grid.size:
+        for item in reflections:
+            if np.isfinite(item.intensity_with_lp):
+                profile += item.intensity_with_lp * _peak_profile(
+                    grid,
+                    item.two_theta_deg,
+                    settings.fwhm_deg,
+                    settings,
+                )
+        if float(np.max(profile)) > 0:
+            profile = profile / float(np.max(profile)) * 100.0
 
     warnings = list(structure.warnings)
     if effective_window_empty:
-        warnings.append(
-            "Requested 2theta and d-spacing filter do not overlap; "
-            "the emitted profile grid is retained for compatibility and the "
-            "effective window is empty."
-        )
+        detail = "the effective window is empty."
+        if settings.compute_profile:
+            detail = "the emitted profile grid is retained for compatibility and " + detail
+        warnings.append("Requested 2theta and d-spacing filter do not overlap; " + detail)
     elif not reflections:
         warnings.append("No theoretical reflections fall inside the selected 2theta window.")
-    if settings.step_deg > 0.05:
+    if settings.compute_profile and settings.step_deg > 0.05:
         warnings.append("The profile grid is coarse; use step_deg <= 0.02 for peak-position plots.")
     active_elastic_tensor = elastic_tensor if settings.include_elasticity else None
     if active_elastic_tensor is not None:
@@ -761,6 +765,7 @@ def simulate_powder_pattern(
         "profile_eta": settings.profile_eta,
         "pattern_axis": settings.pattern_axis,
         "profile_point_count": int(grid.size),
+        "compute_profile": settings.compute_profile,
         "max_profile_points": settings.max_profile_points,
         # Geometric Bragg d-min from the configured analysis upper bound. This
         # governs the reflection search and is distinct from both the last

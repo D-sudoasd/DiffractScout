@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 import math
 
@@ -66,6 +67,45 @@ def test_profile_resource_guard_rejects_extreme_grid(demo_inputs: Path) -> None:
             structure,
             AnalysisSettings(step_deg=1e-6, max_profile_points=1000),
         )
+
+
+def test_reflections_only_preserves_all_discrete_records_without_sampling(
+    demo_inputs: Path, monkeypatch
+) -> None:
+    structure = load_structure(demo_inputs / "synthetic_fcc_al.cif")
+    settings = AnalysisSettings(include_patterns=False, include_elasticity=False)
+    baseline = simulate_powder_pattern(structure, settings)
+    assert baseline.two_theta_grid.size > 0
+
+    def unexpected_profile(*args, **kwargs):
+        pytest.fail("Reflections-only analysis sampled a profile")
+
+    monkeypatch.setattr(diffraction, "_peak_profile", unexpected_profile)
+    monkeypatch.setattr(diffraction, "MAX_PROFILE_WORK", 1)
+    result = simulate_powder_pattern(
+        structure, replace(settings, compute_profile=False, max_profile_points=1)
+    )
+    assert result.reflections == baseline.reflections
+    assert result.two_theta_grid.size == result.intensity_profile.size == 0
+    assert result.metadata["profile_point_count"] == 0
+    assert result.metadata["profile_sampled_two_theta_range_deg"] is None
+
+    with pytest.raises(ValueError, match="Reciprocal search"):
+        simulate_powder_pattern(
+            structure, replace(settings, compute_profile=False, max_reflection_estimate=1)
+        )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        AnalysisSettings(compute_profile=False),
+        AnalysisSettings(compute_profile=False, include_patterns=False, include_figures=True),
+    ],
+)
+def test_profile_exports_require_sampling(settings: AnalysisSettings) -> None:
+    with pytest.raises(ValueError, match="require compute_profile=True"):
+        diffraction.validate_analysis_settings(settings)
 
 
 def test_unknown_source_preset_is_rejected(demo_inputs: Path) -> None:
