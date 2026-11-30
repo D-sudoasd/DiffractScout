@@ -260,19 +260,19 @@ if tk is not None:
         def _make_variables(self) -> None:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", "Ti-Al-V").strip("._-")
-            self.composition_var = tk.StringVar(value="Ti-Al-V")
-            self.basis_var = tk.StringVar(value="nominal")
-            self.nominal_var = tk.StringVar(value="TC4")
-            self.percent_var = tk.StringVar(value="")
-            self.host_var = tk.StringVar(value="")
+            self.composition_var = tk.StringVar(self, value="Ti-Al-V")
+            self.basis_var = tk.StringVar(self, value="nominal")
+            self.nominal_var = tk.StringVar(self, value="TC4")
+            self.percent_var = tk.StringVar(self, value="")
+            self.host_var = tk.StringVar(self, value="")
             self.output_var = tk.StringVar(
-                value=str((Path.cwd() / f"initial_cifs_{safe_name}_{timestamp}").resolve())
+                self, value=str((Path.cwd() / f"initial_cifs_{safe_name}_{timestamp}").resolve())
             )
-            self.parameter_var = tk.StringVar(value="")
-            self.offline_var = tk.BooleanVar(value=not bool(os.environ.get("MP_API_KEY", "").strip()))
-            self.api_key_var = tk.StringVar(value="")
-            self.show_key_var = tk.BooleanVar(value=False)
-            self.phase_vars = {phase: tk.BooleanVar(value=True) for phase in PHASES}
+            self.parameter_var = tk.StringVar(self, value="")
+            self.offline_var = tk.BooleanVar(self, value=not bool(os.environ.get("MP_API_KEY", "").strip()))
+            self.api_key_var = tk.StringVar(self, value="")
+            self.show_key_var = tk.BooleanVar(self, value=False)
+            self.phase_vars = {phase: tk.BooleanVar(self, value=True) for phase in PHASES}
             self.basis_var.trace_add("write", lambda *_args: self._refresh_basis_label())
             self.show_key_var.trace_add("write", lambda *_args: self._refresh_key_visibility())
             self.offline_var.trace_add("write", lambda *_args: self._refresh_key_visibility())
@@ -394,7 +394,7 @@ if tk is not None:
 
             progress_row = ttk.Frame(footer)
             progress_row.pack(fill="x", pady=(6, 3))
-            self.status_var = tk.StringVar(value="")
+            self.status_var = tk.StringVar(self, value="")
             self.status_label = ttk.Label(progress_row, textvariable=self.status_var)
             self.status_label.pack(side="left", fill="x", expand=True, anchor="w")
             self.progress = ttk.Progressbar(progress_row, mode="indeterminate", length=120)
@@ -554,7 +554,7 @@ if tk is not None:
                     self.advanced_frame,
                     text=self._t("template", phase=_PHASE_LABELS[phase][self.lang]),
                 ).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
-                var = tk.StringVar(value="")
+                var = tk.StringVar(self, value="")
                 self._template_vars[phase] = var
                 entry = ttk.Entry(self.advanced_frame, textvariable=var)
                 entry.grid(row=row, column=1, sticky="ew", pady=3)

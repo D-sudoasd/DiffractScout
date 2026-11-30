@@ -76,6 +76,8 @@ All notable changes are recorded here. The project follows semantic versioning a
 
 - The native desktop can open and select CIF files when the optional system
   drag-and-drop extension is installed but cannot initialize on that host.
+- Desktop analysis, CIF preparation and task forms read the values entered
+  in their own window when the process has multiple Tk interpreters.
 - Honor CIF symmetry-operator and Hall-only declarations in reflection
   references, and isolate settings incompatible with site expansion or the
   cell metric. Rounded compatible cells report the spacing of the printed
