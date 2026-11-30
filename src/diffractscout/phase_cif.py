@@ -28,6 +28,7 @@ from .composition import (
     parse_composition_text,
 )
 from .models import CandidateRecord
+from .cif_input import clean_value as _clean_cif, first_known, has_value as _has_cif_value
 from .structure import load_structure, select_structure_block, unit_cell_formula_weight_g_mol
 from .structure_types import infer_structure_type
 from .utils import sha256_file
@@ -1311,28 +1312,18 @@ def _read_cif_identity(path: Path) -> tuple[str, str, str]:
 
 
 def _hm_symbol(block: gemmi.cif.Block) -> str:
-    for tag in (
-        "_symmetry_space_group_name_H-M",
-        "_space_group_name_H-M_alt",
+    return first_known(block, (
+        "_symmetry_space_group_name_H-M", "_space_group_name_H-M_alt",
         "_symmetry_space_group_name_Hall",
-    ):
-        if _has_cif_value(block, tag):
-            return _clean_cif(block.find_value(tag))
-    return ""
+    ))
 
 
 def _it_number(block: gemmi.cif.Block) -> str:
-    for tag in ("_space_group_IT_number", "_symmetry_Int_Tables_number"):
-        if _has_cif_value(block, tag):
-            return _clean_cif(block.find_value(tag)).split("(", 1)[0].strip()
-    return ""
+    return first_known(block, ("_space_group_IT_number", "_symmetry_Int_Tables_number")).split("(", 1)[0].strip()
 
 
 def _formula_text(block: gemmi.cif.Block) -> str:
-    for tag in ("_chemical_formula_sum", "_chemical_formula_structural"):
-        if _has_cif_value(block, tag):
-            return _clean_cif(block.find_value(tag))
-    return ""
+    return first_known(block, ("_chemical_formula_sum", "_chemical_formula_structural"))
 
 
 def _write_index(path: Path, records: Sequence[PrototypeRecord]) -> None:
@@ -1378,16 +1369,6 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     import json
 
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def _clean_cif(value: object | None) -> str:
-    if value is None:
-        return ""
-    return str(value).strip().strip("'\"")
-
-
-def _has_cif_value(block: gemmi.cif.Block, tag: str) -> bool:
-    return _clean_cif(block.find_value(tag)) not in {"", "?", "."}
 
 
 def _required_cif_value(block: gemmi.cif.Block, tag: str) -> str:

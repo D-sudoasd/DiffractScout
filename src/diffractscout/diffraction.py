@@ -294,9 +294,28 @@ def validate_analysis_settings(settings: AnalysisSettings) -> None:
             )
 
 
-def _profile_point_count(settings: AnalysisSettings) -> int:
-    span = settings.two_theta_max_deg - settings.two_theta_min_deg
-    return int(math.ceil(span / settings.step_deg)) + 1
+def _profile_grid(settings: AnalysisSettings) -> np.ndarray:
+    """Build only the samples inside the scan, applying its limit before allocation."""
+    if not settings.compute_profile:
+        return np.empty(0, dtype=float)
+    start, stop, step = settings.two_theta_min_deg, settings.two_theta_max_deg, settings.step_deg
+    intervals = (stop - start) / step
+    if not math.isfinite(intervals):
+        raise ValueError(f"Profile grid exceeds max_profile_points={settings.max_profile_points:,}.")
+    last_index = math.ceil(intervals)
+    last_angle = start + last_index * step
+    # Include a nominal endpoint rounded just above stop, never a fractional extra step.
+    if last_angle > stop and last_angle - stop > 1e-12 * max(1.0, abs(stop)):
+        last_index -= 1
+    count = last_index + 1
+    if count > settings.max_profile_points:
+        raise ValueError(
+            f"Profile grid would contain {count:,} points, exceeding max_profile_points="
+            f"{settings.max_profile_points:,}. Increase step_deg or the explicit safety limit."
+        )
+    grid = start + np.arange(count, dtype=float) * step
+    grid[-1] = min(grid[-1], stop)
+    return grid
 
 
 def _reflection_search_estimate(cell: gemmi.UnitCell, d_min_A: float) -> int:
@@ -485,12 +504,7 @@ def simulate_powder_pattern(
     ) and effective_window is None
     # Narrow 2θ by Bragg intersection with optional d bounds, then filter by d.
     settings = apply_d_range_to_settings(settings)
-    point_count = _profile_point_count(settings) if settings.compute_profile else 0
-    if point_count > settings.max_profile_points:
-        raise ValueError(
-            f"Profile grid would contain {point_count:,} points, exceeding max_profile_points="
-            f"{settings.max_profile_points:,}. Increase step_deg or the explicit safety limit."
-        )
+    grid = _profile_grid(settings)
 
     theta_max = np.deg2rad(settings.two_theta_max_deg / 2.0)
     d_min = wavelength / (2.0 * np.sin(theta_max))
@@ -500,7 +514,22 @@ def simulate_powder_pattern(
     )
     # If user d_min is stricter (larger) than Bragg d_min, still search to Bragg
     # d_min but filter reflections; if user d_min is smaller, Bragg already limits.
+    if structure.small_structure is None or structure.space_group_object is None:
+        raise ValueError("Reflection calculation requires a CIF structure with resolved symmetry.")
     cell = structure.small_structure.cell
+    space_group = structure.space_group_object
+    if not cell.is_compatible_with_spacegroup(space_group):
+        raise ValueError(
+            f"The unit-cell metric is incompatible with the resolved space group {space_group.xhm()}. "
+            "Check the cell and crystallographic setting before grouping reflections."
+        )
+    # A rounded metric can pass Gemmi's compatibility test while slightly
+    # separating equivalent hkl. In that case search both signs and keep the
+    # published representative itself, including at a d/angle boundary.
+    exact_metric = cell.is_compatible_with_spacegroup(
+        space_group, 1e-12 * max(cell.a, cell.b, cell.c) ** 2
+    )
+    operations = space_group.operations()
     cell_volume = float(cell.volume)
     if effective_window_empty:
         # The geometric intersection is authoritative. Do not let the
@@ -519,25 +548,26 @@ def simulate_powder_pattern(
             )
         miller_array = gemmi.make_miller_array(
             cell,
-            structure.space_group_object,
+            space_group,
             float(d_min_search),
             0.0,
-            True,
+            exact_metric,
         )
         if len(miller_array) > settings.max_reflection_estimate:
             raise ValueError(
                 f"Gemmi generated {len(miller_array):,} reciprocal candidates, exceeding "
                 f"max_reflection_estimate={settings.max_reflection_estimate:,}."
             )
-    calculator = gemmi.StructureFactorCalculatorX(structure.small_structure.cell)
-    four_index = uses_miller_bravais(structure.space_group_object)
+    calculator = gemmi.StructureFactorCalculatorX(cell)
+    scattering = structure.structure_factor_structure or structure.small_structure
+    four_index = uses_miller_bravais(space_group)
     reflections: list[ReflectionRecord] = []
 
     for raw_hkl in miller_array:
         hkl = tuple(int(value) for value in raw_hkl)
-        if hkl == (0, 0, 0) or structure.space_group_object.operations().is_systematically_absent(hkl):
+        if hkl == (0, 0, 0) or operations.is_systematically_absent(hkl):
             continue
-        d_spacing = float(structure.small_structure.cell.calculate_d(hkl))
+        d_spacing = float(cell.calculate_d(hkl))
         if not np.isfinite(d_spacing) or d_spacing <= 0:
             continue
         if settings.d_min_A is not None and d_spacing < float(settings.d_min_A) - 1e-12:
@@ -552,9 +582,10 @@ def simulate_powder_pattern(
         if two_theta < settings.two_theta_min_deg - 1e-9 or two_theta > settings.two_theta_max_deg + 1e-9:
             continue
 
-        representative, multiplicity = canonical_hkl_family(structure.space_group_object, hkl)
-        sf_structure = structure.structure_factor_structure or structure.small_structure
-        structure_factor = calculator.calculate_sf_from_small_structure(sf_structure, hkl)
+        representative, multiplicity = canonical_hkl_family(space_group, hkl)
+        if not exact_metric and hkl != representative:
+            continue
+        structure_factor = calculator.calculate_sf_from_small_structure(scattering, hkl)
         structure_factor_sq = float(abs(structure_factor) ** 2)
         no_lp = float(multiplicity * structure_factor_sq)
         lp = _lp_factor(theta_rad)
@@ -695,18 +726,6 @@ def simulate_powder_pattern(
         for index, item in enumerate(reflections)
     ]
 
-    grid = settings.two_theta_min_deg + np.arange(point_count, dtype=float) * settings.step_deg
-    if (
-        grid.size
-        and grid[-1] > settings.two_theta_max_deg
-        and abs(float(grid[-1]) - settings.two_theta_max_deg)
-        <= 1e-12 * max(1.0, abs(settings.two_theta_max_deg))
-    ):
-        grid[-1] = float(settings.two_theta_max_deg)
-    # Do not use a half-step tolerance here: it can emit samples above the
-    # user-requested upper bound when the span is not an integer number of
-    # steps.
-    grid = grid[grid <= settings.two_theta_max_deg]
     sampled_two_theta_range = (
         [float(grid[0]), float(grid[-1])] if grid.size else None
     )

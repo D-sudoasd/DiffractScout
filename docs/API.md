@@ -61,6 +61,12 @@ retain individual job identities. `load_result_object` returns the result type
 for that workflow; `get_result` provides a common artifact/table interface
 across all workflow types, including `fetch` and `adapt`.
 
+For a saved phase, `load_result_object` verifies the archived CIF bytes and
+reconstructs the Gemmi objects needed for subsequent reflection calculations.
+If a newer parser interprets a historical CIF differently, the saved tables and
+arrays remain readable and the phase warnings give the reason its native
+structure could not be restored.
+
 ## Local CIF analysis
 
 ```python

@@ -87,6 +87,11 @@ This separation permits independent testing and supports future providers or exp
 
 ## Structural validation
 
+`cif_input.py` selects the structure-bearing data block, reads shared CIF tags
+and resolves the setting for both native site expansion and diffraction.
+`structure.py` validates sites and cell parameters and computes the structural
+metadata. CIF preparation uses the same tag readers.
+
 CIF loading is fail-closed for missing cell parameters, invalid cell geometry, zero/negative volume, missing atom sites, and unreadable structure blocks. Space-group resolution follows a recorded order:
 
 1. explicit CIF symbol;
