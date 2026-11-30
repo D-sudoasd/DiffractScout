@@ -303,6 +303,59 @@ def _create_test_app():
     pytest.skip(f"Tk/Tcl startup unavailable: {last_exc}")
 
 
+def test_embedded_desktop_reads_visible_inputs_from_its_own_tk_root(tmp_path) -> None:
+    from diffractscout.gui_cifs import InitialCifDialog
+
+    first = _create_test_app()
+    try:
+        app = _create_test_app()
+        try:
+            app.input_mode.set("wavelength")
+            app.update_idletasks()
+            radiation = app._radiation_value_widgets[0]
+            radiation.delete(0, "end")
+            radiation.insert(0, "0.123984198433")
+            assert app._form_analysis_settings().wavelength_A == 0.123984198433
+
+            workspace = tmp_path / "jobs"
+            app.tasks_view.workspace_entry.delete(0, "end")
+            app.tasks_view.workspace_entry.insert(0, str(workspace))
+            assert app.tasks_view.workspace_path() == workspace
+
+            dialog = InitialCifDialog(app, language="en")
+            dialog.output_entry.delete(0, "end")
+            dialog.output_entry.insert(0, str(tmp_path / "selected-output"))
+            dialog.composition_entry.delete(0, "end")
+            dialog.composition_entry.insert(0, "Ti-Nb")
+            request = dialog._form_values()
+            assert request["composition"] == "Ti-Nb"
+            assert request["output_dir"] == str(tmp_path / "selected-output")
+        finally:
+            app.destroy()
+    finally:
+        first.destroy()
+
+
+def test_file_buttons_work_when_native_drop_extension_cannot_load(monkeypatch, tmp_path) -> None:
+    class UnavailableDnD:
+        @staticmethod
+        def require(root):
+            assert root.winfo_exists()
+            raise RuntimeError("Unable to load tkdnd library.")
+
+    monkeypatch.setattr(gui_module, "TkinterDnD", UnavailableDnD)
+    app = _create_test_app()
+    try:
+        assert app._drop_type is None
+        cif = tmp_path / "example.cif"
+        cif.write_text("data_example\n", encoding="utf-8")
+        monkeypatch.setattr(gui_module.filedialog, "askopenfilenames", lambda **kw: (str(cif),))
+        app._add_cif_files()
+        assert app.local_inputs == [cif]
+    finally:
+        app.destroy()
+
+
 def test_gui_main_converts_constructor_failure_to_actionable_exit(
     monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

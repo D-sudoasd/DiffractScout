@@ -7,6 +7,64 @@ import gemmi
 import pytest
 
 from diffractscout.structure import load_structure, structure_mass_metadata
+from diffractscout.diffraction import simulate_powder_pattern
+from diffractscout.models import AnalysisSettings
+
+
+@pytest.mark.parametrize("declaration", ["cif_hall_symbol", "cif_symmetry_operations"])
+def test_beta_ti_hall_and_operator_declarations_preserve_bcc_reflections(tmp_path, declaration):
+    source = Path(__file__).resolve().parents[1] / "src/diffractscout/prototype_data/cod_9008554_beta_ti.cif"
+    document = gemmi.cif.read_file(str(source))
+    block = document.sole_block()
+    block.find_pair_item("_symmetry_space_group_name_H-M").erase()
+    block.find_pair_item("_space_group_IT_number").erase()
+    if declaration == "cif_hall_symbol":
+        block.find_loop("_space_group_symop_operation_xyz").erase()
+    else:
+        block.find_pair_item("_symmetry_space_group_name_Hall").erase()
+    variant = tmp_path / "beta.cif"
+    document.write_file(str(variant))
+
+    structure = load_structure(variant)
+    assert structure.space_group_number == 229
+    assert structure.site_count_unit_cell == 2
+    assert structure.source_metadata["space_group_resolution_source"] == declaration
+    settings = AnalysisSettings(two_theta_max_deg=95)
+    expected = simulate_powder_pattern(load_structure(source), settings)
+    actual = simulate_powder_pattern(structure, settings)
+    assert actual.reflections == expected.reflections
+    assert all(sum(row.hkl) % 2 == 0 for row in actual.reflections)
+
+
+def test_conflicting_site_and_reflection_symmetries_are_reported(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "src/diffractscout/prototype_data/cod_9008554_beta_ti.cif"
+    document = gemmi.cif.read_file(str(source))
+    document.sole_block().set_pair("_symmetry_space_group_name_H-M", "'P 1'")
+    variant = tmp_path / "conflicting.cif"
+    document.write_file(str(variant))
+    with pytest.raises(ValueError, match="site expansion.*differs from the resolved CIF setting"):
+        load_structure(variant)
+
+
+def test_hall_symbol_selects_origin_of_unqualified_hm(demo_inputs, tmp_path):
+    group = gemmi.find_spacegroup_by_name("F d -3 m:2")
+    results = []
+    for label in ("F d -3 m", "F d -3 m:2"):
+        document = gemmi.cif.read_file(str(demo_inputs / "synthetic_fcc_al.cif"))
+        block = document.sole_block()
+        for tag in ("_space_group_IT_number", "_symmetry_Int_Tables_number",
+                    "_space_group_name_H-M_alt", "_symmetry_space_group_name_H-M"):
+            item = block.find_pair_item(tag)
+            if item:
+                item.erase()
+        block.set_pair("_space_group_name_H-M_alt", gemmi.cif.quote(label))
+        block.set_pair("_symmetry_space_group_name_Hall", gemmi.cif.quote(group.hall))
+        path = tmp_path / f"origin{len(results)}.cif"
+        document.write_file(str(path))
+        structure = load_structure(path)
+        assert structure.space_group_symbol == group.xhm()
+        results.append(simulate_powder_pattern(structure, AnalysisSettings()).reflections)
+    assert results[0] == results[1]
 
 
 def test_load_synthetic_fcc(demo_inputs: Path) -> None:

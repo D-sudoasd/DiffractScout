@@ -69,6 +69,38 @@ def test_profile_resource_guard_rejects_extreme_grid(demo_inputs: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("start", "stop", "step", "expected"),
+    [(5, 10, 2, [5, 7, 9]), (5, 5.3, .1, [5, 5.1, 5.2, 5.3]), (5, 5.5, 1, [5])],
+)
+def test_grid_limit_counts_only_exported_samples(demo_inputs, start, stop, step, expected):
+    structure = load_structure(demo_inputs / "synthetic_fcc_al.cif")
+    settings = AnalysisSettings(two_theta_min_deg=start, two_theta_max_deg=stop,
+                                step_deg=step, max_profile_points=len(expected))
+    run = simulate_powder_pattern(structure, settings)
+    assert run.two_theta_grid.tolist() == pytest.approx(expected)
+    assert run.metadata["profile_point_count"] == len(expected)
+
+
+def test_rounded_metric_uses_published_hkl_even_on_scan_boundary(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "src/diffractscout/prototype_data/cod_9008554_beta_ti.cif"
+    document = gemmi.cif.read_file(str(source))
+    block = document.sole_block()
+    block.set_pair("_cell_length_b", "3.3064")
+    variant = tmp_path / "rounded.cif"
+    document.write_file(str(variant))
+    structure = load_structure(variant)
+    boundary = two_theta_for_d(3.3065 / 2, 1.5406)
+    result = simulate_powder_pattern(structure, AnalysisSettings(two_theta_max_deg=boundary))
+    assert [row.hkl for row in result.reflections] == [(1, 1, 0), (2, 0, 0)]
+    for row in result.reflections:
+        assert row.d_spacing_A == pytest.approx(structure.small_structure.cell.calculate_d(row.hkl), rel=1e-13)
+    block.set_pair("_cell_length_b", "3.6")
+    document.write_file(str(variant))
+    with pytest.raises(ValueError, match="unit-cell metric is incompatible"):
+        simulate_powder_pattern(load_structure(variant), AnalysisSettings())
+
+
 def test_reflections_only_preserves_all_discrete_records_without_sampling(
     demo_inputs: Path, monkeypatch
 ) -> None:

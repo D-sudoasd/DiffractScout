@@ -15,6 +15,7 @@ import pytest
 
 from diffractscout import pipeline
 from diffractscout.demo import SYNTHETIC_FCC_CIF
+from diffractscout.diffraction import simulate_powder_pattern
 from diffractscout.models import AnalysisSettings, CandidateRecord, DownloadArtifact
 from diffractscout.utils import write_json
 from diffractscout.validation import verify_bundle
@@ -135,10 +136,56 @@ def test_local_results_match_existing_pipeline_and_verify(demo_inputs, tmp_path,
         np.testing.assert_array_equal(expected.two_theta_grid, actual.two_theta_grid)
         np.testing.assert_allclose(expected.intensity_profile, actual.intensity_profile, rtol=0, atol=0)
         assert actual.structure.cif_path.is_file()
+        recalculated = simulate_powder_pattern(actual.structure, settings, elastic_tensor=actual.elastic_tensor)
+        assert recalculated.reflections == expected.reflections
     assert verify_bundle(status["output_dir"])["ok"]
     response = get_result(status["run_id"], workspace=workspace, table="peak_reference", limit=1)
     assert len(response["rows"]) == 1
     assert response["integrity"] == "passed"
+
+
+def test_checkpoint_arrays_are_written_as_npz_and_rebound_to_exact_cif(demo_inputs, tmp_path):
+    from diffractscout.workflow.checkpoints import load_analysis, publish_checkpoint, save_analysis
+    from diffractscout.structure import load_structure
+
+    class NpzOnly(np.ndarray):
+        def tolist(self):
+            pytest.fail("An NPZ profile array was also converted to JSON")
+
+    cif = demo_inputs / "synthetic_fcc_al.cif"
+    phase = simulate_powder_pattern(load_structure(cif), AnalysisSettings())
+    phase.intensity_profile = phase.intensity_profile.view(NpzOnly)
+    checkpoint = publish_checkpoint(tmp_path / "saved", lambda path: save_analysis(path, phase))
+    restored = load_analysis(checkpoint, cif_path=cif)
+    np.testing.assert_array_equal(restored.intensity_profile, phase.intensity_profile)
+    other = tmp_path / "other.cif"
+    other.write_bytes(cif.read_bytes() + b"\n# another file\n")
+    with pytest.raises(ValueError, match="Checkpoint CIF content differs"):
+        load_analysis(checkpoint, cif_path=other)
+
+    phase.structure.space_group_symbol = "P 1"
+    historical = publish_checkpoint(tmp_path / "historical", lambda path: save_analysis(path, phase))
+    archived = load_analysis(historical, cif_path=cif)
+    assert archived.structure.space_group_object is None
+    assert archived.reflections == phase.reflections
+    assert any("interpretation differs" in message for message in archived.warnings)
+
+
+def test_checkpoint_environment_covers_native_helpers_and_offline_prototypes(tmp_path, monkeypatch):
+    from diffractscout.workflow import checkpoints
+
+    package = tmp_path / "diffractscout"
+    module = package / "workflow/checkpoints.py"
+    module.parent.mkdir(parents=True)
+    monkeypatch.setattr(checkpoints, "__file__", str(module))
+    previous = checkpoints.environment()["source_sha256"]
+    for relative in ("hkl.py", "exporters.py", "cif_input.py", "prototype_data/phase.cif"):
+        member = package / relative
+        member.parent.mkdir(exist_ok=True)
+        member.write_text(relative, encoding="utf-8")
+        current = checkpoints.environment()["source_sha256"]
+        assert current != previous
+        previous = current
 
 
 def test_export_failure_resume_reuses_queries_downloads_and_calculations(workspace, monkeypatch):

@@ -74,6 +74,18 @@ All notable changes are recorded here. The project follows semantic versioning a
 
 ### Fixed
 
+- The native desktop can open and select CIF files when the optional system
+  drag-and-drop extension is installed but cannot initialize on that host.
+- Desktop analysis, CIF preparation and task forms read the values entered
+  in their own window when the process has multiple Tk interpreters.
+- Honor CIF symmetry-operator and Hall-only declarations in reflection
+  references, and isolate settings incompatible with site expansion or the
+  cell metric. Rounded compatible cells report the spacing of the printed
+  Miller indices, including at a scan boundary.
+- Apply the profile point limit to samples inside the scan bounds, and restore
+  verified native crystal structures when reading a saved analysis. Checkpoint
+  identity covers native helper modules and the bundled prototype CIFs.
+
 - Preserved saved changes in temporary Excel previews when closing the GUI.
 - Rejected `.xlsx` quick-export targets combined with disabled Excel output
   before writing, and reported the retained bundle workbook if publishing its

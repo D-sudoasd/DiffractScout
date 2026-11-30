@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from ..storage.safety import (
     safe_relative_manifest_parts,
 )
 from ..storage.transactions import _rename_directory_noreplace
+from ..structure import load_structure
 from ..utils import package_versions, sha256_file, to_jsonable, write_json
 from .store import read_json
 
@@ -31,14 +33,15 @@ def environment() -> dict[str, Any]:
     # Python sources, including this serializer, so changed code cannot silently
     # consume a prior numerical checkpoint under the same package version.
     package = Path(__file__).resolve().parents[1]
-    names = {"diffraction.py", "structure.py", "elasticity.py", "elasticity_input.py", "models.py",
-             "phase_cif.py", "cif_quality.py", "initial_cifs.py", "selection.py", "composition.py",
-             "pipeline.py", "presets.py"}
-    sources = {p.relative_to(package).as_posix(): sha256_file(p)
-               for p in sorted(package.rglob("*.py"))
-               if (p.parent == package and p.name in names)
-               or (len(p.relative_to(package).parts) >= 2
-                   and p.relative_to(package).parts[0] in {"workflow", "providers", "storage", "plotting"})}
+    # Include new native helpers automatically. Desktop presentation and the
+    # independent compatibility applications do not participate in these jobs.
+    native_sources = [
+        path for path in package.rglob("*.py")
+        if path.relative_to(package).parts[0] not in {"desktop", "compat"}
+        and not path.name.startswith("gui")
+    ]
+    sources = {path.relative_to(package).as_posix(): sha256_file(path)
+               for path in [*native_sources, *(package / "prototype_data").glob("*.cif")]}
     source_digest = sha256_file(os.sys.executable) if getattr(os.sys, "frozen", False) else fingerprint(sources)
     return {"versions": package_versions(), "source_sha256": source_digest,
             "python": os.sys.version.split()[0], "checkpoint_schema": 1}
@@ -94,9 +97,10 @@ def publish_checkpoint(destination: Path, writer) -> Path:
 
 
 def save_analysis(directory: Path, analysis: PhaseAnalysis) -> None:
-    payload = to_jsonable(analysis)
-    payload.pop("two_theta_grid")
-    payload.pop("intensity_profile")
+    # The two arrays have an NPZ representation. Avoid expanding them into
+    # millions of temporary Python floats just to discard the JSON values.
+    payload = {f.name: getattr(analysis, f.name) for f in fields(analysis)
+               if f.name not in {"two_theta_grid", "intensity_profile"}}
     write_json(directory / "analysis.json", payload)
     np.savez(directory / "arrays.npz", two_theta_grid=analysis.two_theta_grid,
              intensity_profile=analysis.intensity_profile)
@@ -110,6 +114,29 @@ def tensor_from_dict(payload: dict[str, Any] | None) -> ElasticTensor | None:
     if values.get("raw_payload_path"):
         values["raw_payload_path"] = Path(values["raw_payload_path"])
     return ElasticTensor(**values)
+
+
+def _restore_calculation_structure(saved: StructureRecord, cif_path: Path) -> str | None:
+    """Attach native objects only for the same CIF and its recorded interpretation."""
+    if sha256_file(cif_path) != saved.cif_sha256:
+        raise ValueError(f"Checkpoint CIF content differs from the archived structure: {cif_path}")
+    try:
+        parsed = load_structure(cif_path)
+    except ValueError as error:
+        return f"Saved CIF could not be reconstructed for further calculations: {error}"
+    if parsed.cif_sha256 != saved.cif_sha256:
+        raise ValueError(f"Checkpoint CIF changed during reconstruction: {cif_path}")
+    identity_fields = ("data_block", "cell_parameters", "space_group_symbol",
+                       "site_count_asymmetric", "site_count_unit_cell")
+    if any(getattr(saved, name) != getattr(parsed, name) for name in identity_fields):
+        return (
+            "Current CIF interpretation differs from the saved block, cell, space group or site counts. "
+            "Historical results are available without a reconstructed calculation structure."
+        )
+    saved.small_structure = parsed.small_structure
+    saved.structure_factor_structure = parsed.structure_factor_structure
+    saved.space_group_object = parsed.space_group_object
+    return None
 
 
 def load_analysis(directory: Path, *, cif_path: Path | None = None) -> PhaseAnalysis:
@@ -130,6 +157,9 @@ def load_analysis(directory: Path, *, cif_path: Path | None = None) -> PhaseAnal
         result.intensity_profile = arrays["intensity_profile"]
     if cif_path is not None:
         from ..pipeline import _rebind_metadata_paths
+        warning = _restore_calculation_structure(result.structure, cif_path)
+        if warning:
+            result.warnings.append(warning)
         result.structure.source_metadata = _rebind_metadata_paths(result.structure.source_metadata, old_path.parent, cif_path.parent)
         result.metadata = _rebind_metadata_paths(result.metadata, old_path.parent, cif_path.parent)
         if result.elastic_tensor and result.elastic_tensor.raw_payload_path:

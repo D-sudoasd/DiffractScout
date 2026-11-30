@@ -74,24 +74,33 @@ except ImportError:  # pragma: no cover - platform-dependent
     tk = None  # type: ignore[assignment]
     filedialog = messagebox = ttk = None  # type: ignore[assignment]
 
-try:  # Optional drag-and-drop; soft-fail when tkinterdnd2 is absent.
+try:  # Optional file-drop integration.
     from tkinterdnd2 import DND_FILES, TkinterDnD
-
-    _HAS_DND = True
 except ImportError:  # pragma: no cover - optional dependency
     DND_FILES = None  # type: ignore[assignment]
     TkinterDnD = None  # type: ignore[assignment]
-    _HAS_DND = False
 
 
 if tk is not None:
-    _TkBase = TkinterDnD.Tk if _HAS_DND and TkinterDnD is not None else tk.Tk
+    _TkBase = TkinterDnD.Tk if TkinterDnD is not None else tk.Tk
 
     class DiffractScoutApp(_TkBase):  # type: ignore[valid-type,misc]
         """Desktop controller; all scientific work is delegated to tested pipeline functions."""
 
         def __init__(self) -> None:
-            super().__init__()
+            # TkinterDnD.Tk bundles Tk startup and extension loading. Initialize
+            # the single Tk root first so a missing native tkdnd binary leaves
+            # file selection available and genuine Tk startup errors propagate.
+            tk.Tk.__init__(self)
+            self._drop_type = None
+            load_dnd = getattr(TkinterDnD, "require", None) or getattr(TkinterDnD, "_require", None)
+            if load_dnd is not None:
+                try:
+                    self.TkdndVersion = load_dnd(self)
+                except (OSError, RuntimeError, tk.TclError):
+                    pass
+                else:
+                    self._drop_type = DND_FILES
             self.title(f"DiffractScout {__version__}")
             # Prefer a size that fits common 1080p / laptop viewports; content scrolls.
             self.geometry("1200x820")
@@ -281,31 +290,31 @@ if tk is not None:
             self._schedule_wrap_update()
 
         def _create_variables(self) -> None:
-            self.lang_var = tk.StringVar(value=self.lang)
-            self.local_output = tk.StringVar()
-            self.local_recursive = tk.BooleanVar(value=True)
-            self.include_excel = tk.BooleanVar(value=True)
-            self.include_elasticity = tk.BooleanVar(value=True)
-            self.export_lab_views = tk.BooleanVar(value=True)
-            self.include_patterns = tk.BooleanVar(value=True)
-            self.include_figures = tk.BooleanVar(value=False)
-            self.overwrite = tk.BooleanVar(value=False)
+            self.lang_var = tk.StringVar(self, value=self.lang)
+            self.local_output = tk.StringVar(self)
+            self.local_recursive = tk.BooleanVar(self, value=True)
+            self.include_excel = tk.BooleanVar(self, value=True)
+            self.include_elasticity = tk.BooleanVar(self, value=True)
+            self.export_lab_views = tk.BooleanVar(self, value=True)
+            self.include_patterns = tk.BooleanVar(self, value=True)
+            self.include_figures = tk.BooleanVar(self, value=False)
+            self.overwrite = tk.BooleanVar(self, value=False)
 
-            self.energy_shortcut = tk.StringVar(value=_SHORTCUT_CU)
-            self.input_mode = tk.StringVar(value="source")
-            self.source_preset = tk.StringVar(value="Cu Ka")
-            self.radiation_value = tk.StringVar(value="1.5406")
-            self.two_theta_min = tk.StringVar(value="5")
-            self.two_theta_max = tk.StringVar(value="120")
-            self.step = tk.StringVar(value="0.02")
-            self.fwhm = tk.StringVar(value="0.15")
-            self.eta = tk.StringVar(value="0.5")
-            self.d_min_A = tk.StringVar(value="")
-            self.d_max_A = tk.StringVar(value="")
-            self.profile_model = tk.StringVar(value="pseudo_voigt")
-            self.pattern_axis = tk.StringVar(value="two_theta")
-            self.max_profile_points = tk.StringVar(value="1000000")
-            self.max_reflection_estimate = tk.StringVar(value="2000000")
+            self.energy_shortcut = tk.StringVar(self, value=_SHORTCUT_CU)
+            self.input_mode = tk.StringVar(self, value="source")
+            self.source_preset = tk.StringVar(self, value="Cu Ka")
+            self.radiation_value = tk.StringVar(self, value="1.5406")
+            self.two_theta_min = tk.StringVar(self, value="5")
+            self.two_theta_max = tk.StringVar(self, value="120")
+            self.step = tk.StringVar(self, value="0.02")
+            self.fwhm = tk.StringVar(self, value="0.15")
+            self.eta = tk.StringVar(self, value="0.5")
+            self.d_min_A = tk.StringVar(self, value="")
+            self.d_max_A = tk.StringVar(self, value="")
+            self.profile_model = tk.StringVar(self, value="pseudo_voigt")
+            self.pattern_axis = tk.StringVar(self, value="two_theta")
+            self.max_profile_points = tk.StringVar(self, value="1000000")
+            self.max_reflection_estimate = tk.StringVar(self, value="2000000")
             self.input_mode.trace_add("write", lambda *_args: self._sync_radiation_controls())
             self.source_preset.trace_add("write", lambda *_args: self._sync_radiation_controls())
             self.energy_shortcut.trace_add("write", lambda *_args: self._on_energy_shortcut())
@@ -313,27 +322,27 @@ if tk is not None:
             self.include_elasticity.trace_add("write", lambda *_args: self._sync_output_dependencies())
             self.export_lab_views.trace_add("write", lambda *_args: self._sync_output_dependencies())
 
-            self.cij_c11 = tk.StringVar(value="")
-            self.cij_c12 = tk.StringVar(value="")
-            self.cij_c44 = tk.StringVar(value="")
-            self.cij_status = tk.StringVar(value="")
+            self.cij_c11 = tk.StringVar(self, value="")
+            self.cij_c12 = tk.StringVar(self, value="")
+            self.cij_c44 = tk.StringVar(self, value="")
+            self.cij_status = tk.StringVar(self, value="")
 
-            self.mp_composition = tk.StringVar(value="Ti-6Al-4V")
-            self.mp_key = tk.StringVar(value=os.environ.get("MP_API_KEY", ""))
-            self.mp_show_key = tk.BooleanVar(value=False)
-            self.mp_output = tk.StringVar()
-            self.mp_mode = tk.StringVar(value="possible_phases")
-            self.mp_e_hull = tk.StringVar()
-            self.mp_subsystem_order = tk.StringVar()
-            self.mp_per_subsystem = tk.StringVar()
-            self.mp_limit = tk.StringVar(value="50")
-            self.mp_include_deprecated = tk.BooleanVar(value=False)
-            self.mp_conventional = tk.BooleanVar(value=True)
+            self.mp_composition = tk.StringVar(self, value="Ti-6Al-4V")
+            self.mp_key = tk.StringVar(self, value=os.environ.get("MP_API_KEY", ""))
+            self.mp_show_key = tk.BooleanVar(self, value=False)
+            self.mp_output = tk.StringVar(self)
+            self.mp_mode = tk.StringVar(self, value="possible_phases")
+            self.mp_e_hull = tk.StringVar(self)
+            self.mp_subsystem_order = tk.StringVar(self)
+            self.mp_per_subsystem = tk.StringVar(self)
+            self.mp_limit = tk.StringVar(self, value="50")
+            self.mp_include_deprecated = tk.BooleanVar(self, value=False)
+            self.mp_conventional = tk.BooleanVar(self, value=True)
 
-            self.status_text = tk.StringVar(value=self._t("status_ready"))
+            self.status_text = tk.StringVar(self, value=self._t("status_ready"))
             self._status_state: tuple[str, dict[str, object]] = ("status_ready", {})
-            self.input_count_text = tk.StringVar(value=self._t("inputs_none"))
-            self.input_path_text = tk.StringVar(value="")
+            self.input_count_text = tk.StringVar(self, value=self._t("inputs_none"))
+            self.input_path_text = tk.StringVar(self, value="")
 
         def _build_compat_menu(self) -> None:
             menu = tk.Menu(self, tearoff=False)
@@ -1283,10 +1292,10 @@ if tk is not None:
             self.open_button = self.preview_button
 
         def _enable_dnd(self, widget: Any) -> None:
-            if not _HAS_DND or DND_FILES is None:
+            if self._drop_type is None:
                 return
             try:
-                widget.drop_target_register(DND_FILES)
+                widget.drop_target_register(self._drop_type)
                 widget.dnd_bind("<<Drop>>", self._on_drop_files)
             except Exception:  # pragma: no cover - optional path
                 return

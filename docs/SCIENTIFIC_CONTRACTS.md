@@ -20,10 +20,15 @@ Space-group identity is resolved in the following order and the chosen source is
 
 1. explicit CIF Hermann–Mauguin symbol;
 2. explicit International Tables number;
-3. Gemmi inference from the parsed small structure;
+3. the setting identified by Gemmi from a CIF symmetry-operator list or Hall symbol, then its parsed H–M symbol;
 4. P1 fallback with a warning when no reliable declaration can be resolved.
 
-A disagreement between explicit symbol and number, or between the declared group and the independent spglib search, is recorded as a diagnostic. The diffraction calculation uses the resolved Gemmi group; users must review any mismatch before interpreting systematic absences.
+A matching Hall symbol or set of operators can specify the setting of an IT
+number, an unqualified R symbol or an H–M symbol shared by two origin choices.
+DiffractScout records the selected source.
+It reports an error for a phase if the native group used to expand sites
+conflicts with the resolved reflection group. Disagreements with a declared
+number or an independent spglib search are reported in the phase diagnostics.
 
 ### Unit-cell mass and density
 
@@ -88,6 +93,13 @@ The scan window must satisfy
 and the display-profile step and FWHM must be finite and positive. The pseudo-Voigt mixing fraction must lie in `[0, 1]`.
 
 Candidate generation uses a relative $d_{min}$ search margin of $10^{-10}$ plus `nextafter(d_min, 0)` to avoid floating-point exclusion of a reflection exactly at the upper $2\theta$ boundary. The requested angular interval is then enforced directly with a $10^{-9}$ degree comparison tolerance. The search margin improves completeness and does not intentionally widen the exported scan range.
+
+The unit cell must pass Gemmi's metric compatibility check for the resolved
+group before reflections can be grouped into families. For a compatible cell
+whose metric has small rounding differences above floating-point precision,
+the search includes all indices and evaluates the member printed in the
+reference table. Its spacing and inclusion at a scan boundary then follow the
+reported cell and Miller indices.
 
 When a *d*-spacing filter is enabled, its inclusive Bragg-angle interval is
 intersected with the requested 2θ interval. Equality is a nonempty
@@ -239,7 +251,7 @@ continuous CSV/Excel profile only.
 
 Large angular grids, small-$d$ reflection searches, and unrestricted chemical-subsystem expansion can consume substantial memory, API quota, and runtime. DiffractScout applies three explicit guards before the expensive operation begins:
 
-1. `max_profile_points` limits the requested continuous grid size;
+1. `max_profile_points` limits the number of samples inside the requested continuous grid, including a sampled endpoint;
 2. `max_reflection_estimate` limits a conservative reciprocal-space estimate and the actual generated Miller-candidate count;
 3. `max_subsystems` limits the number of chemical-subsystem provider queries implied by the parsed element set and `max_subsystem_order`.
 

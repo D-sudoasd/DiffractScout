@@ -55,8 +55,8 @@ if ttk is not None:
             self._events: dict[str, dict] = {}
             self._event_cursors: dict[str, int] = {}
             self._targets: list[tuple[Any, str]] = []
-            self.workspace = tk.StringVar(value=str(Path.cwd() / "outputs" / "agent-workspace"))
-            self.message = tk.StringVar()
+            self.workspace = tk.StringVar(self, value=str(Path.cwd() / "outputs" / "agent-workspace"))
+            self.message = tk.StringVar(self)
             self.columnconfigure(0, weight=1)
             self.rowconfigure(2, weight=1)
             location = ttk.Frame(self)
