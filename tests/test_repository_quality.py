@@ -187,8 +187,13 @@ def test_quick_export_batch_reports_special_character_sibling_path(
         (root / "examples" / "demo_cifs" / "synthetic_fcc_al.cif").read_bytes()
     )
     environment = os.environ.copy()
-    scripts_dir = str(Path(sys.executable).resolve().parent)
-    environment["PATH"] = scripts_dir + os.pathsep + environment.get("PATH", "")
+    # Exercise this checkout and its test interpreter even if an unrelated
+    # installed quick-export command is on the developer's PATH. The separate
+    # installed-console test covers the launcher's intentional precedence.
+    system_root = Path(os.environ["SystemRoot"])
+    environment["PATH"] = os.pathsep.join(map(str, (
+        Path(sys.executable).resolve().parent, system_root / "System32", system_root,
+    )))
     completed = subprocess.run(
         ["cmd.exe", "/d", "/c", "call", str(script), str(input_dir)],
         input="\r\n",
