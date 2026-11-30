@@ -74,24 +74,33 @@ except ImportError:  # pragma: no cover - platform-dependent
     tk = None  # type: ignore[assignment]
     filedialog = messagebox = ttk = None  # type: ignore[assignment]
 
-try:  # Optional drag-and-drop; soft-fail when tkinterdnd2 is absent.
+try:  # Optional file-drop integration.
     from tkinterdnd2 import DND_FILES, TkinterDnD
-
-    _HAS_DND = True
 except ImportError:  # pragma: no cover - optional dependency
     DND_FILES = None  # type: ignore[assignment]
     TkinterDnD = None  # type: ignore[assignment]
-    _HAS_DND = False
 
 
 if tk is not None:
-    _TkBase = TkinterDnD.Tk if _HAS_DND and TkinterDnD is not None else tk.Tk
+    _TkBase = TkinterDnD.Tk if TkinterDnD is not None else tk.Tk
 
     class DiffractScoutApp(_TkBase):  # type: ignore[valid-type,misc]
         """Desktop controller; all scientific work is delegated to tested pipeline functions."""
 
         def __init__(self) -> None:
-            super().__init__()
+            # TkinterDnD.Tk bundles Tk startup and extension loading. Initialize
+            # the single Tk root first so a missing native tkdnd binary leaves
+            # file selection available and genuine Tk startup errors propagate.
+            tk.Tk.__init__(self)
+            self._drop_type = None
+            load_dnd = getattr(TkinterDnD, "require", None) or getattr(TkinterDnD, "_require", None)
+            if load_dnd is not None:
+                try:
+                    self.TkdndVersion = load_dnd(self)
+                except (OSError, RuntimeError, tk.TclError):
+                    pass
+                else:
+                    self._drop_type = DND_FILES
             self.title(f"DiffractScout {__version__}")
             # Prefer a size that fits common 1080p / laptop viewports; content scrolls.
             self.geometry("1200x820")
@@ -1283,10 +1292,10 @@ if tk is not None:
             self.open_button = self.preview_button
 
         def _enable_dnd(self, widget: Any) -> None:
-            if not _HAS_DND or DND_FILES is None:
+            if self._drop_type is None:
                 return
             try:
-                widget.drop_target_register(DND_FILES)
+                widget.drop_target_register(self._drop_type)
                 widget.dnd_bind("<<Drop>>", self._on_drop_files)
             except Exception:  # pragma: no cover - optional path
                 return

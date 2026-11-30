@@ -30,7 +30,7 @@ See [the replacement audit](REPLACEMENT_AUDIT.md) for CLI-only inherited options
 
 A normal Python installation with Tk support is required. On Linux, the operating-system package is commonly named `python3-tk` or `tk`.
 
-Optional extra `.[gui-dnd]` installs `tkinterdnd2` and enables file/folder drop onto the local CIF list; the button-based workflow remains available without it.
+Optional extra `.[gui-dnd]` enables file and folder drops onto the local CIF list when the native `tkdnd` extension loads. The file and folder buttons also work when this extension is absent or unavailable on the host.
 
 The GUI starts in Chinese (`zh`). Use the language selector in the header to
 switch between Chinese and English. Screenshots in this guide are

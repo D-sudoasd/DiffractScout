@@ -74,6 +74,8 @@ All notable changes are recorded here. The project follows semantic versioning a
 
 ### Fixed
 
+- The native desktop can open and select CIF files when the optional system
+  drag-and-drop extension is installed but cannot initialize on that host.
 - Honor CIF symmetry-operator and Hall-only declarations in reflection
   references, and isolate settings incompatible with site expansion or the
   cell metric. Rounded compatible cells report the spacing of the printed

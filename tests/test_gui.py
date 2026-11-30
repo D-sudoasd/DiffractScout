@@ -303,6 +303,26 @@ def _create_test_app():
     pytest.skip(f"Tk/Tcl startup unavailable: {last_exc}")
 
 
+def test_file_buttons_work_when_native_drop_extension_cannot_load(monkeypatch, tmp_path) -> None:
+    class UnavailableDnD:
+        @staticmethod
+        def require(root):
+            assert root.winfo_exists()
+            raise RuntimeError("Unable to load tkdnd library.")
+
+    monkeypatch.setattr(gui_module, "TkinterDnD", UnavailableDnD)
+    app = _create_test_app()
+    try:
+        assert app._drop_type is None
+        cif = tmp_path / "example.cif"
+        cif.write_text("data_example\n", encoding="utf-8")
+        monkeypatch.setattr(gui_module.filedialog, "askopenfilenames", lambda **kw: (str(cif),))
+        app._add_cif_files()
+        assert app.local_inputs == [cif]
+    finally:
+        app.destroy()
+
+
 def test_gui_main_converts_constructor_failure_to_actionable_exit(
     monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
