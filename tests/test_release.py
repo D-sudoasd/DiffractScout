@@ -216,3 +216,20 @@ def test_release_receipt_records_installed_entrypoint_checks_without_repo_artifa
         "entrypoint-metadata",
         "installed-entrypoints",
     } <= commands
+
+
+def test_undefined_bibliography_keys_ignores_frontmatter_and_email_addresses() -> None:
+    module = _load_check_release()
+    paper = (
+        "---\n"
+        "title: Example\n"
+        "authors:\n"
+        "  - name: Author\n"
+        "    email: researcher@imr.ac.cn\n"
+        "---\n\n"
+        "# Summary\n\n"
+        "Contact author@example.org about [@known_key; @missing_key].\n"
+    )
+    bibliography = "@article{known_key,\n  title = {Known}\n}\n"
+
+    assert module._undefined_bibliography_keys(paper, bibliography) == ["missing_key"]

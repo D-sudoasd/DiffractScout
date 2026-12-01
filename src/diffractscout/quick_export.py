@@ -340,6 +340,8 @@ def quick_export(
     if output is None:
         output_path = Path("diffractscout_quick_export").resolve()
     else:
+        if not os.fspath(output).strip():
+            raise ValueError("Output path must not be empty.")
         output_path = Path(output).expanduser()
 
     excel_target: Path | None = None

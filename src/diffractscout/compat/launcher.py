@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from typing import Sequence
 from ..console import configure_cli_output
+from ..storage.safety import redact_secrets
 
 
 WORKFLOWS = {
@@ -35,7 +37,12 @@ def dispatch(workflow: str, argv: Sequence[str] = ()) -> int:
         )
         return 2
     except (ValueError, OSError, RuntimeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        message = redact_secrets(
+            exc,
+            os.environ.get("MP_API_KEY"),
+            os.environ.get("MATERIALS_PROJECT_API_KEY"),
+        )
+        print(f"ERROR: {message}", file=sys.stderr)
         return 2
 
 

@@ -94,6 +94,8 @@ def validate_input_output_separation(
 ) -> None:
     """Reject input/output overlap before an overwrite can remove source data."""
 
+    if not os.fspath(output_dir).strip():
+        raise ValueError("Output directory path must not be empty.")
     target = Path(output_dir).expanduser().resolve()
     for item in inputs:
         source = Path(item).expanduser().resolve()

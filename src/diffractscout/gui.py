@@ -382,10 +382,21 @@ if tk is not None:
         def _launch_compat(self, workflow: str) -> None:
             try:
                 command = [sys.executable]
-                if not getattr(sys, "frozen", False):
+                env = os.environ.copy()
+                env["PYTHONUTF8"] = "1"
+                if getattr(sys, "frozen", False):
+                    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+                else:
+                    source = str(Path(__file__).resolve().parents[1])
+                    existing_pythonpath = env.get("PYTHONPATH", "")
+                    env["PYTHONPATH"] = (
+                        f"{source}{os.pathsep}{existing_pythonpath}"
+                        if existing_pythonpath
+                        else source
+                    )
                     command.extend(["-m", "diffractscout"])
                 command.extend(["compat", workflow])
-                subprocess.Popen(command)
+                subprocess.Popen(command, env=env)
             except OSError as exc:
                 messagebox.showerror("DiffractScout", str(exc), parent=self)
 

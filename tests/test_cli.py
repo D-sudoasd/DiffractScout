@@ -549,3 +549,61 @@ def test_cli_prepare_cifs_offline_ignores_mp_api_key_and_redacts_errors(
     err = capsys.readouterr().err
     assert "[redacted]" in err
     assert "secret-xyz-123" not in err
+
+
+@pytest.mark.parametrize("empty_output", ["", "   "])
+def test_cli_rejects_empty_or_whitespace_output_paths(
+    demo_inputs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, empty_output: str
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    commands = [
+        ["analyze", str(demo_inputs), "-o", empty_output, "--no-excel"],
+        ["benchmark", "-o", empty_output],
+        ["demo", "-o", empty_output, "--no-excel"],
+        ["prepare-cifs", "Ti", "-o", empty_output, "--offline", "--phase", "beta"],
+        ["fetch-prototypes", "Ti", "-o", empty_output, "--phase", "alpha-double-prime"],
+        ["quick-export", str(demo_inputs), "-o", empty_output],
+    ]
+    for argv in commands:
+        code = main(argv)
+        captured = capsys.readouterr()
+        assert code == 2, argv
+        assert "ERROR:" in captured.err
+        assert list(cwd.iterdir()) == []
+
+
+def test_cli_benchmark_json_surfaces_verification_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import diffractscout.cli as cli
+
+    output = tmp_path / "bench"
+    monkeypatch.setattr(
+        cli,
+        "verify_benchmark_bundle",
+        lambda _path: {"ok": False, "manifest": str(output / "benchmark_manifest.json"), "errors": ["tampered report"]},
+    )
+    code = main(["benchmark", "-o", str(output), "--json"])
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["all_passed"] is True
+    assert payload["verification"]["ok"] is False
+    assert payload["verification"]["errors"] == ["tampered report"]
+
+
+def test_cli_maps_typeerror_to_error_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import diffractscout.cli as cli
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise TypeError("bad type argument")
+
+    monkeypatch.setattr(cli, "analyze_cifs", fail)
+    code = main(["analyze", str(tmp_path), "-o", str(tmp_path / "out")])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.err.startswith("ERROR: bad type argument")
+    assert "Traceback" not in captured.err

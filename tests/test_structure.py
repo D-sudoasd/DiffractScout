@@ -527,3 +527,73 @@ def test_spglib_dict_and_attribute_datasets_are_supported(
         225,
         "F m -3 m",
     )[2] == "match"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "rhombohedral", "expected_symbol"),
+    [
+        ("R -3 m R", True, "R -3 m:R"),
+        ("R -3 m H", False, "R -3 m:H"),
+    ],
+)
+def test_space_delimited_rhombohedral_setting_resolves_via_cif_symbol(
+    tmp_path: Path, symbol: str, rhombohedral: bool, expected_symbol: str
+) -> None:
+    cell = (
+        "_cell_length_a 5\n_cell_length_b 5\n_cell_length_c 5\n"
+        "_cell_angle_alpha 75\n_cell_angle_beta 75\n_cell_angle_gamma 75"
+        if rhombohedral
+        else "_cell_length_a 4\n_cell_length_b 4\n_cell_length_c 6\n"
+        "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 120"
+    )
+    cif = tmp_path / f"{symbol.replace(' ', '_')}.cif"
+    cif.write_text(
+        f"""data_space_delimited_r
+{cell}
+_space_group_name_H-M_alt '{symbol}'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Al1 Al 0 0 0 1
+""",
+        encoding="utf-8",
+    )
+    structure = load_structure(cif)
+    assert structure.space_group_symbol == expected_symbol
+    assert structure.source_metadata["space_group_resolution_source"] == "cif_symbol"
+    assert structure.source_metadata["space_group_setting"] == expected_symbol.rsplit(":", 1)[-1]
+
+
+def test_space_delimited_r_setting_with_hexagonal_cell_fails_compatibility(
+    tmp_path: Path,
+) -> None:
+    cif = tmp_path / "r_setting_on_hex_cell.cif"
+    cif.write_text(
+        """data_r_setting_on_hex_cell
+_cell_length_a 4
+_cell_length_b 4
+_cell_length_c 6
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 120
+_symmetry_space_group_name_H-M 'R -3 m R'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Al1 Al 0 0 0 1
+""",
+        encoding="utf-8",
+    )
+    structure = load_structure(cif)
+    assert structure.space_group_symbol == "R -3 m:R"
+    assert structure.source_metadata["space_group_resolution_source"] == "cif_symbol"
+    with pytest.raises(ValueError, match="unit-cell metric is incompatible"):
+        simulate_powder_pattern(structure, AnalysisSettings())

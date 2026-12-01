@@ -927,3 +927,20 @@ def test_copy_excel_atomic_fallback_detects_target_swap(
     with pytest.raises(FileExistsError, match="changed during fallback publication"):
         _copy_excel_atomic(source, target, overwrite=False)
     assert target.exists()
+
+
+@pytest.mark.parametrize("empty_output", ["", "   "])
+def test_quick_export_rejects_empty_or_whitespace_output_path(
+    demo_inputs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, empty_output: str
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    with pytest.raises(ValueError, match="must not be empty"):
+        quick_export([demo_inputs], empty_output)
+    assert list(cwd.iterdir()) == []
+
+    code = quick_export_main([str(demo_inputs), "-o", empty_output])
+    assert code == 2
+    assert "must not be empty" in capsys.readouterr().err
+    assert list(cwd.iterdir()) == []

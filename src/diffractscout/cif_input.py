@@ -88,7 +88,7 @@ def _find_space_group_by_name(symbol: str) -> gemmi.SpaceGroup | None:
 
 
 def _space_group_setting(symbol: str) -> str | None:
-    match = re.search(r":\s*([HR])\s*$", str(symbol).upper())
+    match = re.search(r"(?::|\s+)([HR])\s*$", str(symbol).upper())
     return match.group(1) if match else None
 
 
@@ -211,16 +211,7 @@ def _resolve_space_group(
             resolved, source = native_group, native_source
 
     if resolved is None and declared_number is not None:
-        try:
-            resolved, source = _find_number_space_group(declared_number, small.cell)
-        except RuntimeError:
-            # A declared number is an explicit crystallographic contract.  An
-            # unresolved R/H setting must fail closed rather than silently
-            # becoming P1 or Gemmi's default H setting.
-            raise ValueError(
-                f"Could not resolve declared International Tables space-group number "
-                f"{declared_number} from the CIF cell metric."
-            ) from None
+        resolved, source = _find_number_space_group(declared_number, small.cell)
 
     if resolved is None and small_symbol:
         resolved = _find_space_group_by_name(small_symbol)

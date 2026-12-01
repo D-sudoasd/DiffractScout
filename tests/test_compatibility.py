@@ -133,3 +133,17 @@ def test_inherited_gui_can_construct_without_starting_event_loop(monkeypatch, tm
     monkeypatch.setattr(tk.Tk, "mainloop", close_after_construction)
     assert peaks.main([]) == 0
     assert captured == [True]
+
+
+def test_dispatch_redacts_mp_api_key_on_error(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    class FailingModule:
+        @staticmethod
+        def main(_argv):
+            raise RuntimeError("request failed with secret-mp-key-999")
+
+    monkeypatch.setenv("MP_API_KEY", "secret-mp-key-999")
+    monkeypatch.setattr(launcher.importlib, "import_module", lambda _name: FailingModule)
+    assert launcher.dispatch("phasescout", ["Ti"]) == 2
+    err = capsys.readouterr().err
+    assert "[redacted]" in err
+    assert "secret-mp-key-999" not in err

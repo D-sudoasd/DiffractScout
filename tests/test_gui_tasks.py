@@ -289,13 +289,53 @@ def test_main_window_tasks_at_minimum_size_and_language_toggle(monkeypatch):
             app.destroy()
 
 
-def test_real_local_job_survives_close_and_reopens_verified_result(tmp_path):
+def test_real_local_job_survives_close_and_reopens_verified_result(tmp_path, monkeypatch):
+    import sys
     from pathlib import Path
     from diffractscout import workflow
+    from diffractscout.workflow import service as workflow_service
 
     source = Path(gui.__file__).parent / "benchmark_data" / "bcc_fe.cif"
     workspace = tmp_path / "workspace"
     output = tmp_path / "results"
+    started_file = tmp_path / "worker.started"
+    gate_file = tmp_path / "worker.release"
+    real_popen = workflow_service.subprocess.Popen
+    worker_gate_script = "\n".join(
+        [
+            "import pathlib, sys, time",
+            "from diffractscout.workflow import runner, worker",
+            "started, gate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])",
+            "orig = runner.analyze_cifs",
+            "def held(*args, **kwargs):",
+            "    started.write_text('1', encoding='utf-8')",
+            "    deadline = time.monotonic() + 30.0",
+            "    while not gate.exists() and time.monotonic() < deadline:",
+            "        time.sleep(0.02)",
+            "    return orig(*args, **kwargs)",
+            "runner.analyze_cifs = held",
+            "raise SystemExit(worker.main(sys.argv[3:]))",
+        ]
+    )
+
+    def gated_popen(command, *args, **kwargs):
+        if (
+            isinstance(command, (list, tuple))
+            and "-m" in command
+            and "diffractscout.workflow.worker" in command
+        ):
+            worker_args = list(command[command.index("diffractscout.workflow.worker") + 1 :])
+            command = [
+                sys.executable,
+                "-c",
+                worker_gate_script,
+                str(started_file),
+                str(gate_file),
+                *worker_args,
+            ]
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(workflow_service.subprocess, "Popen", gated_popen)
     app = make_app()
     closed = False
     try:
@@ -308,12 +348,13 @@ def test_real_local_job_survives_close_and_reopens_verified_result(tmp_path):
         app.include_patterns.set(False)
         app.elastic_overrides[str(source.resolve())] = gui.parse_cubic_cij(230, 135, 116, "GUI override")
         app._run_local()
-        pump(app, lambda: bool(app.tasks_view._jobs), timeout=15)
+        pump(app, lambda: bool(app.tasks_view._jobs) and started_file.exists(), timeout=15)
         run_id = next(iter(app.tasks_view._jobs))
         at_close = workflow.status_job(run_id, workspace=workspace)
         assert at_close["state"] in gui_tasks.ACTIVE_STATES
         app._on_close()
         closed = True
+        gate_file.write_text("release", encoding="utf-8")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             status = workflow.status_job(run_id, workspace=workspace)
@@ -348,6 +389,7 @@ def test_real_local_job_survives_close_and_reopens_verified_result(tmp_path):
         finally:
             root.destroy()
     finally:
+        gate_file.write_text("release", encoding="utf-8")
         if not closed:
             app.destroy()
 

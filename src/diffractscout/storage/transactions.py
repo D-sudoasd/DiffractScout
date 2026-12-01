@@ -51,6 +51,8 @@ _TargetState = TargetState
 
 
 def _validate_output_target(output_dir: str | Path, *, overwrite: bool) -> Path:
+    if not os.fspath(output_dir).strip():
+        raise ValueError("Output directory path must not be empty.")
     raw = Path(output_dir).expanduser()
     _reject_reparse_components(raw, label="output directory")
     output = raw.resolve()

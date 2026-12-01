@@ -26,6 +26,21 @@ DECLARED_ENTRYPOINTS = {
 }
 
 
+def _front_matter_removed(text: str) -> str:
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) == 3:
+            return parts[2]
+    return text
+
+
+def _undefined_bibliography_keys(paper_text: str, bibliography_text: str) -> list[str]:
+    body = _front_matter_removed(paper_text)
+    cited = set(re.findall(r"(?<![\w.])@([A-Za-z0-9_:-]+)", body))
+    defined = set(re.findall(r"@[A-Za-z]+\{([^,]+),", bibliography_text))
+    return sorted(cited - defined)
+
+
 def _missing_preflight_dependencies(*, skip_tests: bool, skip_wheel: bool) -> list[str]:
     """Return optional tools needed by the selected preflight checks."""
 
@@ -417,11 +432,9 @@ def main() -> int:
 
     paper = (ROOT / "paper/paper.md").read_text(encoding="utf-8")
     bibliography = (ROOT / "paper/paper.bib").read_text(encoding="utf-8")
-    cited = set(re.findall(r"@([A-Za-z0-9_:-]+)", paper))
-    defined = set(re.findall(r"@[A-Za-z]+\{([^,]+),", bibliography))
-    undefined = cited - defined
+    undefined = _undefined_bibliography_keys(paper, bibliography)
     if undefined:
-        raise SystemExit("Undefined bibliography keys: " + ", ".join(sorted(undefined)))
+        raise SystemExit("Undefined bibliography keys: " + ", ".join(undefined))
 
     _run([sys.executable, "scripts/check_docs.py"])
     _run([sys.executable, "-m", "compileall", "-q", "src", "tests", "scripts"])

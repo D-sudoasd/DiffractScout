@@ -1619,3 +1619,37 @@ def test_shrinking_result_window_keeps_activity_log_visible() -> None:
         assert app.log.winfo_height() >= 25
     finally:
         app.destroy()
+
+
+def test_launch_compat_configures_subprocess_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import sys
+
+    if gui_module.tk is None:
+        pytest.skip("Tkinter is unavailable in this Python installation.")
+
+    launches: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_popen(command, *, env=None, **_kwargs):
+        launches.append((list(command), dict(env or {})))
+        return object()
+
+    monkeypatch.setattr(gui_module.subprocess, "Popen", fake_popen)
+    dummy = type("DummyApp", (), {})()
+    source_root = str(Path(gui_module.__file__).resolve().parents[1])
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setenv("PYTHONPATH", "/existing/path")
+    gui_module.DiffractScoutApp._launch_compat(dummy, "phasescout")
+    cmd_nonfrozen, env_nonfrozen = launches[-1]
+    assert cmd_nonfrozen == [sys.executable, "-m", "diffractscout", "compat", "phasescout"]
+    assert env_nonfrozen["PYTHONUTF8"] == "1"
+    assert env_nonfrozen["PYTHONPATH"].split(os.pathsep)[0] == source_root
+    assert "PYINSTALLER_RESET_ENVIRONMENT" not in env_nonfrozen
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    gui_module.DiffractScoutApp._launch_compat(dummy, "cif2peaks")
+    cmd_frozen, env_frozen = launches[-1]
+    assert cmd_frozen == [sys.executable, "compat", "cif2peaks"]
+    assert env_frozen["PYTHONUTF8"] == "1"
+    assert env_frozen["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

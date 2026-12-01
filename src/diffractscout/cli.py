@@ -392,12 +392,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             verification = verify_benchmark_bundle(args.output)
             if args.json:
-                print(json.dumps(report, indent=2, ensure_ascii=False))
+                payload = dict(report)
+                if not verification["ok"]:
+                    payload["verification"] = verification
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
                 print(f"Output: {report['output_dir']}")
                 print(f"Checks: {report['passed_checks']}/{report['total_checks']} passed")
                 print(f"Manifest: {report['manifest_path']}")
                 print("PASS" if report["all_passed"] and verification["ok"] else "FAIL")
+                for error in verification["errors"]:
+                    print(f"ERROR: {error}", file=sys.stderr)
             return 0 if report["all_passed"] and verification["ok"] else 2
 
         if args.command == "quick-export":
@@ -503,6 +508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return int(gui_main() or 0)
     except (
         ValueError,
+        TypeError,
         FileNotFoundError,
         FileExistsError,
         PermissionError,

@@ -336,6 +336,8 @@ def adapt_cif(
     matching symmetry cross-check.
     """
 
+    if not os.fspath(destination).strip():
+        raise ValueError("Output CIF path must not be empty.")
     source_path = Path(source).expanduser().resolve()
     destination_path = Path(destination).expanduser().resolve()
     if not source_path.is_file():
@@ -551,6 +553,8 @@ def fetch_prototypes(
         except Exception as exc:
             raise RuntimeError(_redact_provider_error(exc, key, None)) from None
 
+    if not os.fspath(output_dir).strip():
+        raise ValueError("Output directory path must not be empty.")
     destination = Path(output_dir).expanduser().resolve()
     _reject_existing_outputs(destination, selected)
     candidates: list[CandidateRecord] = []

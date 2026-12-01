@@ -279,3 +279,45 @@ def test_plan_does_not_require_matplotlib_for_figures(tmp_path, monkeypatch):
     )
     assert "matplotlib" not in plan["required_dependencies"]
     assert not any(d.get("item") == "matplotlib" for d in plan["diagnostics"])
+
+
+def test_prepare_analyze_planning_matches_runner_target_rules(tmp_path: Path) -> None:
+    from diffractscout.pipeline import analyze_cifs
+
+    empty_dir = tmp_path / "empty-target"
+    empty_dir.mkdir()
+    base_request = {
+        "workflow": "prepare_analyze",
+        "composition": "Ti",
+        "output_dir": str(empty_dir),
+        "preparation": {"offline": True, "phases": ["beta"]},
+    }
+    assert plan_workflow(base_request)["ready"]
+    assert "output_exists" in codes(plan_workflow({**base_request, "workflow": "prepare"}))
+
+    cif = tmp_path / "sample.cif"
+    cif.write_text(
+        "data_s\n_cell_length_a 3.2\n_cell_length_b 3.2\n_cell_length_c 3.2\n"
+        "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+        "_space_group_IT_number 229\n"
+        "loop_\n_atom_site_label\n_atom_site_type_symbol\n"
+        "_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_occupancy\n"
+        "Ti1 Ti 0 0 0 1\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "verified-bundle"
+    analyze_cifs([cif], bundle_dir, include_excel=False)
+
+    assert "output_exists" in codes(plan_workflow({**base_request, "output_dir": str(bundle_dir)}))
+    assert plan_workflow(
+        {**base_request, "output_dir": str(bundle_dir), "execution": {"overwrite": True}}
+    )["ready"]
+
+    unrelated_dir = tmp_path / "unrelated-target"
+    unrelated_dir.mkdir()
+    (unrelated_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    assert "unsafe_overwrite" in codes(
+        plan_workflow(
+            {**base_request, "output_dir": str(unrelated_dir), "execution": {"overwrite": True}}
+        )
+    )

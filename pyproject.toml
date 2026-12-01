@@ -115,6 +115,9 @@ diffractscout = ["benchmark_data/*.cif", "benchmark_data/*.json", "prototype_dat
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-markers"
+filterwarnings = [
+  "ignore:Set OLD_ERROR_HANDLING to false and catch the errors directly\\.:DeprecationWarning:spglib(\\..*)?",
+]
 
 [tool.ruff]
 line-length = 100

@@ -514,6 +514,8 @@ def prepare_cifs(
     from .storage import safety as _safety
     from .storage import transactions as _transactions
 
+    if not os.fspath(output_dir).strip():
+        raise ValueError("Output directory path must not be empty.")
     target = Path(os.path.abspath(os.fspath(Path(output_dir).expanduser())))
     _safety.reject_reparse_components(target, label="initial CIF output")
     if target.exists():

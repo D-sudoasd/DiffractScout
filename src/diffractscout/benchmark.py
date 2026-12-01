@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -483,6 +484,8 @@ def verify_benchmark_bundle(root: str | Path) -> dict[str, Any]:
 
 
 def _prepare_target(output_dir: str | Path, *, overwrite: bool) -> Path:
+    if not os.fspath(output_dir).strip():
+        raise ValueError("Benchmark output directory path must not be empty.")
     raw = Path(output_dir).expanduser()
     _reject_reparse_components(raw, label="benchmark output directory")
     target = raw.resolve()
