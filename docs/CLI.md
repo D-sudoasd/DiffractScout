@@ -2,7 +2,10 @@
 
 The command-line interface uses the same calculation and bundle-verification
 code as the Python API and desktop application. Run `diffractscout --help` for
-the command list or add `--help` to a command for its options.
+the command list or add `--help` to a command for its options. Standalone console
+scripts are also installed for `diffractscout-agent`, `diffractscout-quick-export`,
+`diffractscout-compat` (legacy `cif2peaks` / `phasescout` workflows), and
+`diffractscout-mcp` (requires `diffractscout[mcp]`).
 
 ## JSON interface for external agents
 

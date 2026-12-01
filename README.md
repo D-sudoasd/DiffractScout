@@ -62,7 +62,7 @@ for retained formats, engine differences and validation limits.
 
 Candidate-phase assessment commonly involves several disconnected operations: interpret an alloy grade, enumerate chemical subsystems, query a computed-materials database, download structures, inspect CIF metadata, calculate theoretical reflections, locate elastic constants, and prepare tables for experimental planning. Ad hoc scripts often lose the relationship between the provider record, exact CIF setting, tensor basis, diffraction settings, and final spreadsheet.
 
-DiffractScout represents that chain as one research object. It supports three entry points:
+DiffractScout represents that chain as one research object. It supports four primary workflows across its CLI (`diffractscout`, `diffractscout-agent`, `diffractscout-mcp`, `diffractscout-quick-export`, `diffractscout-compat`), desktop (`diffractscout-gui`), and Python API entry points:
 
 | Workflow | Input | Main output |
 |---|---|---|

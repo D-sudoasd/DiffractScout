@@ -21,7 +21,10 @@ READINESS_SCRIPT = ROOT / "scripts/joss_readiness.py"
 
 DECLARED_ENTRYPOINTS = {
     "diffractscout": "diffractscout.cli:main",
+    "diffractscout-agent": "diffractscout.agent_cli:main",
+    "diffractscout-mcp": "diffractscout.mcp_server:main",
     "diffractscout-quick-export": "diffractscout.quick_export:main",
+    "diffractscout-compat": "diffractscout.compat.launcher:main",
     "diffractscout-gui": "diffractscout.gui:main",
 }
 
@@ -256,6 +259,9 @@ def _clean_wheel_smoke(wheel: Path) -> dict[str, str]:
         benchmark = root / "benchmark"
         quick = root / "quick.xlsx"
         run_installed("diffractscout", "--version")
+        run_installed("diffractscout-agent", "--help")
+        run_installed("diffractscout-compat", "--help")
+        run_installed("diffractscout-quick-export", "--help")
         run_installed("diffractscout", "demo", "-o", str(demo), "--no-excel")
         run_installed("diffractscout", "verify", str(demo))
         run_installed("diffractscout", "inspect", str(demo), "--json")
@@ -286,7 +292,8 @@ def _clean_wheel_smoke(wheel: Path) -> dict[str, str]:
             "source_tree_import": "rejected",
             "commands": (
                 "pip-check,entrypoint-launchers,entrypoint-metadata,installed-entrypoints,"
-                "version,demo,verify,inspect,benchmark,preset-save,preset-show,quick-export,verify,inspect"
+                "version,agent-help,compat-help,quick-export-help,"
+                "demo,verify,inspect,benchmark,preset-save,preset-show,quick-export,verify,inspect"
             ),
         }
 

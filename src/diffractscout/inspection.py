@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import csv
 from contextlib import contextmanager
-import json
 import math
 import os
 from pathlib import Path
 from typing import Any, Iterator
 
+from .storage.safety import loads_strict_json, safe_relative_manifest_parts
 from .validation import verify_bundle
 
 INSPECTION_SCHEMA = "diffractscout_inspection_v1"
@@ -82,19 +82,6 @@ def _failed_report(
     return report
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"non-standard JSON value: {value}")
-
-
 def _read_limited_json(path: Path, *, label: str, max_bytes: int) -> dict[str, Any]:
     size = path.stat().st_size
     if size > max_bytes:
@@ -105,11 +92,7 @@ def _read_limited_json(path: Path, *, label: str, max_bytes: int) -> dict[str, A
         data = handle.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"{label} changed while it was being read.")
-    payload = json.loads(
-        data.decode("utf-8"),
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_json_constant,
-    )
+    payload = loads_strict_json(data.decode("utf-8"), source_name=label)
     if not isinstance(payload, dict):
         raise ValueError(f"{label} root must be a JSON object.")
     return payload
@@ -141,16 +124,9 @@ def _safe_manifest_entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest file entry {index} must be an object.")
         raw_path = entry.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            raise ValueError(f"Manifest file entry {index} has no path.")
-        relative = Path(raw_path)
-        normalized = relative.as_posix()
-        if (
-            relative.is_absolute()
-            or normalized in {".", "manifest.json"}
-            or ".." in relative.parts
-            or any(part in {"", "."} for part in relative.parts)
-        ):
+        parts = safe_relative_manifest_parts(raw_path)
+        normalized = "/".join(parts) if parts is not None else ""
+        if parts is None or normalized == "manifest.json":
             raise ValueError(f"Unsafe manifest path: {raw_path!r}.")
         if normalized in entries:
             raise ValueError(f"Duplicate manifest path: {normalized}.")

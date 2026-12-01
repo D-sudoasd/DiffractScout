@@ -31,7 +31,7 @@ from .models import CandidateRecord
 from .cif_input import clean_value as _clean_cif, first_known, has_value as _has_cif_value
 from .structure import load_structure, select_structure_block, unit_cell_formula_weight_g_mol
 from .structure_types import infer_structure_type
-from .utils import sha256_file
+from .utils import sha256_file, write_json
 
 _SCAFFOLD_NAME = "cod_1523304_ti_nb_cmcm.cif"
 _SCAFFOLD_SOURCE = "COD 1523304"
@@ -426,7 +426,7 @@ def adapt_cif(
             "space_group_number": loaded.space_group_number,
             "warnings": list(loaded.warnings),
         }
-        _write_json(temp_json, payload)
+        write_json(temp_json, payload)
         _publish_new_file(temp_cif, destination_path)
         moved_cif = True
         _publish_new_file(temp_json, sidecar_path)
@@ -1367,12 +1367,6 @@ def _reject_existing_outputs(output_dir: Path, phases: Sequence[str]) -> None:
 
 def _same_path(left: Path, right: Path) -> bool:
     return os.path.normcase(str(left)) == os.path.normcase(str(right))
-
-
-def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    import json
-
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _required_cif_value(block: gemmi.cif.Block, tag: str) -> str:

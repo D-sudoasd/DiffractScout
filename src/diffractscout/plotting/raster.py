@@ -9,6 +9,14 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from ._shared import (
+    _ascii_plot_title,
+    _coerce_profile,
+    _format_tick,
+    _preset,
+    _profile_plot_geometry,
+    _validate_profile_arrays,
+)
 from .vector import _rgb01
 
 _BITMAP_FONT_5X7 = {
@@ -177,7 +185,6 @@ def _raster_xrd_pattern(
     title: str,
     preset_name: str,
 ) -> tuple[int, int, int, bytearray, str]:
-    from . import _ascii_plot_title, _format_tick, _preset, _profile_plot_geometry
 
     preset = _preset(preset_name)
     geometry = _profile_plot_geometry(x_values, y_values, preset, float(preset.dpi))
@@ -253,7 +260,6 @@ def _matplotlib_xrd_figure(
     title: str,
     preset_name: str,
 ):
-    from . import _preset, _validate_profile_arrays
 
     try:
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -457,8 +463,6 @@ def _render_raster(
     preset_name: str,
     matplotlib_renderer: Callable[..., tuple[int, int, int, bytearray, str] | None] | None,
 ) -> tuple[int, int, int, bytearray, str, str]:
-    from . import _ascii_plot_title
-
     renderer = _matplotlib_xrd_pattern if matplotlib_renderer is None else matplotlib_renderer
     matplotlib_result = renderer(
         x_values, y_values, title=plot_title, preset_name=preset_name
@@ -481,8 +485,6 @@ def export_xrd_pattern_png(
     preset_name: str = "publication",
     matplotlib_renderer: Callable[..., tuple[int, int, int, bytearray, str] | None] | None = None,
 ) -> Path:
-    from . import _coerce_profile
-
     x_values, y_values, plot_title = _coerce_profile(
         two_theta_grid=two_theta_grid,
         intensity_profile=intensity_profile,
@@ -515,8 +517,6 @@ def export_xrd_pattern_tiff(
     preset_name: str = "publication",
     matplotlib_renderer: Callable[..., tuple[int, int, int, bytearray, str] | None] | None = None,
 ) -> Path:
-    from . import _coerce_profile
-
     x_values, y_values, plot_title = _coerce_profile(
         two_theta_grid=two_theta_grid,
         intensity_profile=intensity_profile,

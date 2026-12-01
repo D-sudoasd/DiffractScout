@@ -18,7 +18,7 @@ from typing import Mapping, Sequence
 from .cli_presets import add_analysis_options, resolve_cli_analysis
 from .models import AnalysisSettings, PipelineResult
 from .pipeline import analyze_cifs
-from .storage.safety import hardlink_unsupported, reject_reparse_components
+from .storage.safety import publish_file_noreplace, reject_reparse_components
 from .storage.transactions import _acquire_transaction_lock, _release_transaction_lock
 from .utils import sha256_file
 
@@ -56,44 +56,12 @@ def _validate_excel_target(path: Path, *, overwrite: bool) -> None:
         )
 
 
-def _file_identity(stat_result: os.stat_result) -> tuple[int, int]:
-    return (
-        int(getattr(stat_result, "st_dev", 0)),
-        int(getattr(stat_result, "st_ino", 0)),
-    )
-
-
-def _remove_owned_excel_target(
-    target: Path,
-    identity: tuple[int, int] | None,
-) -> None:
-    """Remove only the fallback file descriptor's exact target object."""
-
-    if identity is None or identity == (0, 0):
-        return
-    try:
-        current = target.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    except OSError:
-        return
-    if _file_identity(current) != identity:
-        # Another writer replaced the path; preserving it is mandatory.
-        return
-    try:
-        target.unlink()
-    except OSError:
-        # Cleanup is best effort and must not mask the primary copy error.
-        return
-
-
 def _copy_excel_atomic(source: Path, target: Path, *, overwrite: bool) -> None:
     """Copy a completed bundle workbook without exposing a partial target."""
 
     _validate_excel_target(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
-    fallback_identity: tuple[int, int] | None = None
     source_digest = sha256_file(source)
     source_size = source.stat().st_size
     try:
@@ -114,68 +82,16 @@ def _copy_excel_atomic(source: Path, target: Path, *, overwrite: bool) -> None:
             raise OSError(f"Excel source changed while exporting: {source}")
         if overwrite:
             temporary.replace(target)
-        else:
-            try:
-                # Publish the completed file atomically without replacing a
-                # target created after the preflight check.
-                os.link(temporary, target)
-            except FileExistsError as exc:
-                raise FileExistsError(
-                    f"Excel output was created while exporting: {target}. "
-                    "The new file was preserved; rerun with overwrite=True only if intended."
-                ) from exc
-            except OSError as exc:
-                if not hardlink_unsupported(exc):
-                    raise
-                descriptor: int | None = None
-                try:
-                    try:
-                        descriptor = os.open(
-                            os.fspath(target),
-                            os.O_CREAT
-                            | os.O_EXCL
-                            | os.O_WRONLY
-                            | getattr(os, "O_BINARY", 0),
-                            0o600,
-                        )
-                    except FileExistsError as exists:
-                        raise FileExistsError(
-                            f"Excel output was created while exporting: {target}. "
-                            "The new file was preserved; rerun with overwrite=True only if intended."
-                        ) from exists
-                    fallback_identity = _file_identity(os.fstat(descriptor))
-                    with os.fdopen(descriptor, "wb") as destination:
-                        descriptor = None
-                        with temporary.open("rb") as input_file:
-                            shutil.copyfileobj(input_file, destination)
-                        destination.flush()
-                        os.fsync(destination.fileno())
-                    try:
-                        target_stat = target.stat(follow_symlinks=False)
-                    except OSError as exc:
-                        raise OSError(
-                            f"Could not verify published Excel output: {target}"
-                        ) from exc
-                    if _file_identity(target_stat) != fallback_identity:
-                        raise FileExistsError(
-                            f"Excel output changed during fallback publication: {target}"
-                        )
-                    if (
-                        target_stat.st_size != source_size
-                        or sha256_file(target) != source_digest
-                    ):
-                        raise OSError(
-                            f"Published Excel output failed integrity verification: {target}"
-                        )
-                finally:
-                    if descriptor is not None:
-                        try:
-                            os.close(descriptor)
-                        except OSError:
-                            pass
-    except Exception:
-        _remove_owned_excel_target(target, fallback_identity)
-        raise
+        elif not publish_file_noreplace(
+            temporary,
+            target,
+            expected_digest=source_digest,
+            expected_size=source_size,
+        ):
+            raise FileExistsError(
+                f"Excel output was created while exporting: {target}. "
+                "The new file was preserved; rerun with overwrite=True only if intended."
+            )
     finally:
         if temporary is not None:
             try:

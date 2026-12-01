@@ -24,6 +24,28 @@ from .models import (
 )
 from .providers.base import PhaseProvider
 from .selection import search_candidates
+from .storage.safety import (
+    is_reparse_point as _is_reparse_point,  # noqa: F401
+    validate_input_output_separation as _validate_input_output_separation,
+)
+from .storage.staging import (
+    _copy_local_input,
+    _copy_provider_artifact,  # noqa: F401
+    _lookup_elastic_override,
+    _normalize_download_artifacts,
+    _reconcile_download_coverage,
+)
+from .storage.transactions import (
+    _TargetState,
+    _acquire_transaction_lock,  # noqa: F401
+    _attempt_restore_backup,  # noqa: F401
+    _capture_target_state,
+    _commit_staging_output,
+    _create_staging_output,
+    _lock_path_for,  # noqa: F401
+    _release_transaction_lock,  # noqa: F401
+    _validate_output_target,
+)
 from .structure import load_structure
 from .utils import sha256_file
 from .validation import verify_bundle
@@ -63,66 +85,6 @@ def collect_cif_paths(inputs: Sequence[str | Path], *, recursive: bool = True) -
                 output.append(resolved)
                 seen.add(resolved)
     return output
-
-
-from .storage.safety import (  # noqa: E402, F401
-    FILE_ATTRIBUTE_REPARSE_POINT as _FILE_ATTRIBUTE_REPARSE_POINT,
-    HARDLINK_UNSUPPORTED_ERRNOS as _HARDLINK_UNSUPPORTED_ERRNOS,
-    add_exception_note as _add_exception_note,
-    hardlink_unsupported as _hardlink_unsupported,
-    is_reparse_point as _is_reparse_point,
-    path_exists as _path_exists,
-    process_is_alive as _process_is_alive,
-    record_transaction_warning as _record_transaction_warning,
-    reject_reparse_components as _reject_reparse_components,
-    safe_rmtree as _safe_rmtree,
-    safe_unlink as _safe_unlink,
-    validate_input_output_separation as _validate_input_output_separation,
-)
-from .storage.staging import (  # noqa: E402, F401
-    _bind_override_to_staged_sidecar as _bind_override_to_staged_sidecar,
-    _canonical_material_id as _canonical_material_id,
-    _copy_local_input as _copy_local_input,
-    _copy_local_snapshot as _copy_local_snapshot,
-    _copy_provider_artifact as _copy_provider_artifact,
-    _copy_verified_local_elasticity as _copy_verified_local_elasticity,
-    _failed_download_artifact as _failed_download_artifact,
-    _local_elasticity_sources as _local_elasticity_sources,
-    _lookup_elastic_override as _lookup_elastic_override,
-    _normalize_download_artifacts as _normalize_download_artifacts,
-    _publish_private_snapshot as _publish_private_snapshot,
-    _reconcile_download_coverage as _reconcile_download_coverage,
-    _remove_owned_snapshot as _remove_owned_snapshot,
-    _revalidate_user_tensor as _revalidate_user_tensor,
-    _safe_staged_filename as _safe_staged_filename,
-    _scrub_transaction_path as _scrub_transaction_path,
-    _stable_provider_artifact_error as _stable_provider_artifact_error,
-    _stage_local_elasticity as _stage_local_elasticity,
-    _unique_input_target as _unique_input_target,
-)
-from .storage.transactions import (  # noqa: E402, F401
-    _TargetState as _TargetState,
-    _acquire_transaction_lock as _acquire_transaction_lock,
-    _attempt_restore_backup as _attempt_restore_backup,
-    _bundle_member_fingerprint as _bundle_member_fingerprint,
-    _capture_target_state as _capture_target_state,
-    _commit_staging_output as _commit_staging_output,
-    _create_staging_output as _create_staging_output,
-    _lock_host as _lock_host,
-    _lock_path_for as _lock_path_for,
-    _lock_snapshot as _lock_snapshot,
-    _raise_publication_error as _raise_publication_error,
-    _read_lock_metadata as _read_lock_metadata,
-    _recover_stale_transaction_lock as _recover_stale_transaction_lock,
-    _release_transaction_lock as _release_transaction_lock,
-    _rename_directory_noreplace as _rename_directory_noreplace,
-    _rename_directory_noreplace_linux as _rename_directory_noreplace_linux,
-    _rename_directory_noreplace_macos as _rename_directory_noreplace_macos,
-    _rename_directory_noreplace_windows as _rename_directory_noreplace_windows,
-    _restore_isolated_transaction_lock as _restore_isolated_transaction_lock,
-    _target_identity as _target_identity,
-    _validate_output_target as _validate_output_target,
-)
 
 
 def _rebind_committed_path(path: Path | None, staging: Path, target: Path) -> Path | None:

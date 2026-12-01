@@ -28,11 +28,7 @@ from .desktop.forms import (
     _SHORTCUT_83,
     _SHORTCUT_CU,
     _SHORTCUT_CUSTOM,
-    _as_bool,  # noqa: F401
-    _optional_float,  # noqa: F401
-    _optional_int,  # noqa: F401
-    _required_float,  # noqa: F401
-    _required_int,  # noqa: F401
+    _required_float,
     analysis_settings_from_form,
     discovery_settings_from_form,
 )
@@ -43,12 +39,8 @@ from .desktop.platform import (
     cif_file_dialog_types,
     open_path,
 )
-from .desktop.scrollable import _ScrollableFrame, create_scrollable_panel  # noqa: F401
+from .desktop.scrollable import create_scrollable_panel
 from .desktop.startup import (
-    _GUI_DISPLAY_ERROR_MARKERS,  # noqa: F401
-    _GUI_TCL_RESOURCE_FAILURE_MARKERS,  # noqa: F401
-    _GUI_TCL_RESOURCE_FILE_MARKERS,  # noqa: F401
-    _GUI_TCL_RESOURCE_NAME_MARKERS,  # noqa: F401
     _is_gui_display_initialization_error as _desktop_is_gui_display_error,
     _is_known_gui_startup_tcl_error as _desktop_is_known_startup_error,
     _is_tcl_error as _desktop_is_tcl_error,

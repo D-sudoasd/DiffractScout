@@ -210,6 +210,10 @@ jobs:
           wheel-test/bin/python -m pip install dist/*.whl
           wheel-test/bin/python -m pip check
           wheel-test/bin/diffractscout --version
+          wheel-test/bin/diffractscout-agent --help
+          wheel-test/bin/diffractscout-compat --help
+          wheel-test/bin/diffractscout-quick-export --help
+          test -x wheel-test/bin/diffractscout-mcp
           wheel-test/bin/diffractscout demo -o wheel_demo
           wheel-test/bin/diffractscout verify wheel_demo
           wheel-test/bin/diffractscout inspect wheel_demo --json

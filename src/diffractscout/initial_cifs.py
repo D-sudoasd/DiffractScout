@@ -77,19 +77,12 @@ class PrepareCifsResult:
         return 0 if usable == len(self.records) and usable else 3 if usable else 2
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    output = {}
-    for key, value in pairs:
-        if key in output:
-            raise ValueError(f"Duplicate parameter key {key!r}.")
-        output[key] = value
-    return output
-
-
 def read_phase_parameters(path: str | Path) -> dict[str, dict]:
     """Read strict JSON, rejecting unknown/duplicate keys before output creation."""
-    payload = json.loads(
-        Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_no_duplicate_keys
+    from .storage.safety import loads_strict_json
+
+    payload = loads_strict_json(
+        Path(path).read_bytes(), source_name="phase parameter file"
     )
     if not isinstance(payload, dict) or payload.get("schema") != _PARAMETER_SCHEMA:
         raise ValueError(f"Phase parameter file must use schema {_PARAMETER_SCHEMA!r}.")

@@ -169,7 +169,8 @@ MCP adapter uses the same service and requires a separate extra:
 
 ```bash
 python -m pip install -e ".[mcp]"
-python -m diffractscout.mcp_server
+diffractscout-mcp
+# equivalent: python -m diffractscout.mcp_server
 ```
 
 Configure a local MCP client to launch the interpreter with module arguments,

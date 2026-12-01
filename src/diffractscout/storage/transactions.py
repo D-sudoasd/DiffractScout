@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .. import validation
 from ..utils import sha256_file
 from .safety import (
     add_exception_note as _add_exception_note,
@@ -82,7 +81,9 @@ def _validate_output_target(output_dir: str | Path, *, overwrite: bool) -> Path:
             raise FileExistsError(
                 "Refusing to overwrite output with an unknown manifest schema."
             )
-        verification = validation.verify_bundle(output)
+        from ..validation import verify_bundle
+
+        verification = verify_bundle(output)
         if not verification["ok"]:
             details = "; ".join(verification["errors"][:5])
             raise FileExistsError(
@@ -120,7 +121,9 @@ def _bundle_member_fingerprint(
                 )
         return None
     if manifest_name == "manifest.json":
-        report = validation.verify_bundle(target)
+        from ..validation import verify_bundle
+
+        report = verify_bundle(target)
         if not report["ok"]:
             details = "; ".join(report["errors"][:5])
             raise FileExistsError(

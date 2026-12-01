@@ -8,6 +8,14 @@ from typing import Sequence
 
 import numpy as np
 
+from ._shared import (
+    _coerce_profile,
+    _format_tick,
+    _preset,
+    _profile_plot_geometry,
+    _require_ascii_title,
+)
+
 
 def _polyline(points: Sequence[tuple[float, float]]) -> str:
     return " ".join(f"{x:.2f},{y:.2f}" for x, y in points)
@@ -57,8 +65,6 @@ def export_xrd_pattern_svg(
     title: str = "Theoretical XRD pattern",
     preset_name: str = "publication",
 ) -> Path:
-    from . import _coerce_profile, _format_tick, _preset, _profile_plot_geometry
-
     preset = _preset(preset_name)
     x_values, y_values, plot_title = _coerce_profile(
         two_theta_grid=two_theta_grid,
@@ -137,8 +143,6 @@ def export_xrd_pattern_eps(
     title: str = "Theoretical XRD pattern",
     preset_name: str = "publication",
 ) -> Path:
-    from . import _coerce_profile, _format_tick, _preset, _profile_plot_geometry, _require_ascii_title
-
     preset = _preset(preset_name)
     x_values, y_values, plot_title = _coerce_profile(
         two_theta_grid=two_theta_grid,
@@ -228,8 +232,6 @@ def export_xrd_pattern_pdf(
     title: str = "Theoretical XRD pattern",
     preset_name: str = "publication",
 ) -> Path:
-    from . import _coerce_profile, _format_tick, _preset, _profile_plot_geometry, _require_ascii_title
-
     preset = _preset(preset_name)
     x_values, y_values, plot_title = _coerce_profile(
         two_theta_grid=two_theta_grid,

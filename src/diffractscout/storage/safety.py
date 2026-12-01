@@ -344,8 +344,8 @@ def write_bytes_atomic(path: str | Path, data: bytes) -> Path:
         if descriptor_open:
             with contextlib.suppress(OSError):
                 os.close(descriptor)
-        with contextlib.suppress(FileNotFoundError):
-            temporary.unlink()
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
 
 
 def write_text_atomic(path: str | Path, text: str, *, encoding: str = "utf-8") -> Path:
@@ -374,32 +374,49 @@ def publish_file_noreplace(
             raise
 
     descriptor: int | None = None
+    fallback_identity: tuple[int, int] | None = None
     try:
-        descriptor = os.open(
-            os.fspath(candidate),
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
+        try:
+            descriptor = os.open(
+                os.fspath(candidate),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+        except FileExistsError:
+            return False
+        fallback_identity = file_identity(os.fstat(descriptor))
         with os.fdopen(descriptor, "wb") as output:
             descriptor = None
             with temporary.open("rb") as source:
                 shutil.copyfileobj(source, output)
             output.flush()
             os.fsync(output.fileno())
-        if expected_size is not None and candidate.stat().st_size != expected_size:
+        target_stat = candidate.stat(follow_symlinks=False)
+        if (
+            fallback_identity not in {None, (0, 0)}
+            and file_identity(target_stat) != fallback_identity
+        ):
+            raise FileExistsError(
+                f"Output changed during fallback publication: {candidate}"
+            )
+        if expected_size is not None and target_stat.st_size != expected_size:
             raise OSError("Published snapshot size failed integrity verification.")
         if expected_digest is not None and sha256_file(candidate) != expected_digest:
             raise OSError("Published snapshot SHA-256 failed integrity verification.")
         return True
-    except FileExistsError:
-        return False
     except Exception:
         if descriptor is not None:
             with contextlib.suppress(OSError):
                 os.close(descriptor)
-        safe_unlink(
-            candidate,
-            warning_sink=warning_sink,
-            context="partial snapshot fallback",
-        )
+        if fallback_identity not in {None, (0, 0)}:
+            try:
+                current_stat = candidate.stat(follow_symlinks=False)
+            except OSError:
+                current_stat = None
+            if current_stat is not None and file_identity(current_stat) == fallback_identity:
+                safe_unlink(
+                    candidate,
+                    warning_sink=warning_sink,
+                    context="partial snapshot fallback",
+                )
         raise

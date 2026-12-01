@@ -920,8 +920,7 @@ def test_copy_excel_atomic_fallback_detects_target_swap(
     identities = iter([(100, 1), (200, 2), (200, 2)])
     monkeypatch.setattr(quick_export_module.os, "link", raise_einval)
     monkeypatch.setattr(
-        quick_export_module,
-        "_file_identity",
+        "diffractscout.storage.safety.file_identity",
         lambda _stat: next(identities),
     )
     with pytest.raises(FileExistsError, match="changed during fallback publication"):

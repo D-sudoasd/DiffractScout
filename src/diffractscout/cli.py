@@ -20,7 +20,6 @@ from .console import (
     _diagnostic_lines,  # noqa: F401
     _pipeline_exit_code,
     _print_result,
-    _result_artifact_paths,  # noqa: F401
     configure_cli_output,
 )
 from .demo import write_demo_inputs

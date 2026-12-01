@@ -32,7 +32,10 @@ from .models import (
     DownloadArtifact,
     PhaseAnalysis,
 )
-from .storage.safety import safe_spreadsheet_text as _safe_spreadsheet_text
+from .storage.safety import (
+    safe_spreadsheet_text as _safe_spreadsheet_text,
+    write_text_atomic as _write_text_atomic,
+)
 from .utils import package_versions, runtime_environment, sha256_file, to_jsonable, utc_now_iso, write_json
 
 CANDIDATE_HEADERS = [item.name for item in fields(CandidateRecord)]
@@ -259,28 +262,6 @@ def _portable_json_value(value: Any, bundle_root: Path | None = None) -> Any:
             ),
         )
     return to_jsonable(value)
-
-
-def _write_text_atomic(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.replace(path)
-    finally:
-        _unlink_temporary(temporary)
-    return path
 
 
 def _unlink_temporary(path: Path | None) -> None:

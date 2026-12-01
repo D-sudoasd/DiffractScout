@@ -11,6 +11,7 @@ from typing import Any
 from .storage.safety import (
     is_reparse_point as _is_reparse_point,  # noqa: F401
     reject_reparse_components as _reject_reparse_components,
+    safe_relative_manifest_parts,
 )
 from .utils import sha256_file
 
@@ -73,16 +74,12 @@ def verify_bundle(bundle: str | Path) -> dict[str, Any]:
         if not isinstance(raw_path, str) or not raw_path.strip():
             errors.append(f"manifest file entry {index} has an empty or non-string path")
             continue
-        relative = Path(raw_path)
-        normalized = relative.as_posix()
-        if (
-            relative.is_absolute()
-            or normalized in {".", "manifest.json"}
-            or ".." in relative.parts
-            or any(part in {"", "."} for part in relative.parts)
-        ):
+        parts = safe_relative_manifest_parts(raw_path)
+        normalized = "/".join(parts) if parts is not None else ""
+        if parts is None or normalized == "manifest.json":
             errors.append(f"unsafe manifest path: {raw_path}")
             continue
+        relative = Path(*parts)
         if normalized in declared:
             errors.append(f"duplicate manifest path: {normalized}")
             continue
