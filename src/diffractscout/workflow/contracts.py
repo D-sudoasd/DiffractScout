@@ -425,13 +425,14 @@ def plan_workflow(request: WorkflowRequest | Mapping[str, Any], *, provider: Any
             _reject_reparse_components(Path(request.output_dir), label="workflow output")
             _validate_input_output_separation(sources, request.output_dir)
             target = Path(request.output_dir)
-            if target.exists() and (not target.is_dir() or (
+            if request.workflow == "prepare":
+                if target.exists():
+                    diagnostic("output_exists", "Preparation requires a new output directory.", "prepare", "output_dir")
+            elif target.exists() and (not target.is_dir() or (
                 any(target.iterdir()) and not request.execution["overwrite"]
             )):
                 diagnostic("output_exists", "Choose a new output directory; the target is already occupied.", item="output_dir")
-            if target.exists() and request.workflow == "prepare":
-                diagnostic("output_exists", "Preparation requires a new output directory.", "prepare", "output_dir")
-            if (target.is_dir() and any(target.iterdir()) and request.execution["overwrite"]
+            elif (target.is_dir() and any(target.iterdir()) and request.execution["overwrite"]
                     and request.workflow in ("analyze", "discover", "run", "prepare_analyze")):
                 from ..validation import verify_bundle
                 verification = verify_bundle(target)

@@ -256,9 +256,19 @@ def quick_export(
     if output is None:
         output_path = Path("diffractscout_quick_export").resolve()
     else:
-        if not os.fspath(output).strip():
+        raw_output = os.fspath(output)
+        if not raw_output.strip():
             raise ValueError("Output path must not be empty.")
-        output_path = Path(output).expanduser()
+        output_path = Path(raw_output).expanduser()
+        name_stripped = output_path.name.strip()
+        if output_path.name and not name_stripped:
+            raise ValueError("Output path must not be empty.")
+        if name_stripped.lower() == ".xlsx" or (
+            output_path.suffix.lower() == ".xlsx" and not output_path.stem.strip()
+        ):
+            raise ValueError(
+                "Excel output path must include a non-empty filename before '.xlsx'."
+            )
 
     excel_target: Path | None = None
     if output_path.suffix.lower() == ".xlsx":

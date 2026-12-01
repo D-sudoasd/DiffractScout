@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -324,7 +325,7 @@ def resolve_cli_analysis(args: argparse.Namespace) -> ResolvedCliAnalysis:
     explicit = set(getattr(args, _EXPLICIT_ATTR, ()))
     values = _default_preset_values()
     preset_path = getattr(args, "preset", None)
-    if preset_path:
+    if preset_path is not None:
         loaded = load_analysis_preset(preset_path)
         for field in ("radiation_value", "d_min_A", "d_max_A"):
             if loaded[field] == "":
@@ -418,7 +419,13 @@ def save_cli_preset(
 ) -> Path:
     """Save a CLI preset while requiring explicit permission to replace files."""
 
-    target = Path(path).expanduser()
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise TypeError("preset path must be a string or path-like value") from exc
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("preset path must be a non-empty string")
+    target = Path(raw).expanduser()
     if target.is_symlink():
         raise ValueError(f"Refusing to write a preset through a symbolic link: {target}")
     resolved_parent = target.parent.resolve()

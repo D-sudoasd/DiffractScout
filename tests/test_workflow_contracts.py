@@ -321,3 +321,25 @@ def test_prepare_analyze_planning_matches_runner_target_rules(tmp_path: Path) ->
             {**base_request, "output_dir": str(unrelated_dir), "execution": {"overwrite": True}}
         )
     )
+
+
+def test_prepare_workflow_emits_single_output_exists_diagnostic(tmp_path: Path) -> None:
+    occupied_dir = tmp_path / "occupied-prepare"
+    occupied_dir.mkdir()
+    (occupied_dir / "existing.txt").write_text("keep", encoding="utf-8")
+    empty_dir = tmp_path / "empty-prepare"
+    empty_dir.mkdir()
+
+    for target in (occupied_dir, empty_dir):
+        for overwrite in (False, True):
+            plan = plan_workflow(
+                {
+                    "workflow": "prepare",
+                    "composition": "Ti",
+                    "output_dir": str(target),
+                    "preparation": {"offline": True, "phases": ["beta"]},
+                    "execution": {"overwrite": overwrite},
+                }
+            )
+            assert not plan["ready"]
+            assert [item["code"] for item in plan["diagnostics"]] == ["output_exists"]

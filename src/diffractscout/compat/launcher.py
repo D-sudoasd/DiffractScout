@@ -36,7 +36,7 @@ def dispatch(workflow: str, argv: Sequence[str] = ()) -> int:
             file=sys.stderr,
         )
         return 2
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, TypeError, OSError, RuntimeError) as exc:
         message = redact_secrets(
             exc,
             os.environ.get("MP_API_KEY"),

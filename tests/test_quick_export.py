@@ -943,3 +943,54 @@ def test_quick_export_rejects_empty_or_whitespace_output_path(
     assert code == 2
     assert "must not be empty" in capsys.readouterr().err
     assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "invalid_output",
+    [
+        ".xlsx",
+        "   .xlsx",
+        ".XLSX",
+        "dir/.xlsx",
+        "dir/   .xlsx",
+        "dir/   ",
+        Path(".xlsx"),
+        Path("   .xlsx"),
+    ],
+)
+def test_quick_export_rejects_empty_xlsx_stem_and_whitespace_filename(
+    demo_inputs: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    invalid_output: str | Path,
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    with pytest.raises(ValueError):
+        quick_export([demo_inputs], invalid_output)
+    assert list(cwd.iterdir()) == []
+
+    if isinstance(invalid_output, str):
+        assert quick_export_main([str(demo_inputs), "-o", invalid_output]) == 2
+        assert "ERROR:" in capsys.readouterr().err
+        assert cli_main(["quick-export", str(demo_inputs), "-o", invalid_output]) == 2
+        assert "ERROR:" in capsys.readouterr().err
+        assert list(cwd.iterdir()) == []
+
+
+def test_quick_export_accepts_nested_xlsx_and_directory_targets(
+    demo_inputs: Path, tmp_path: Path
+) -> None:
+    nested_xlsx = tmp_path / "nested" / "valid.xlsx"
+    nested_result = quick_export([demo_inputs], nested_xlsx)
+    assert nested_xlsx.is_file()
+    assert nested_result.output_dir == (tmp_path / "nested" / "valid_bundle").resolve()
+    assert verify_bundle(nested_result.output_dir)["ok"]
+
+    dir_target = tmp_path / "out_dir"
+    dir_result = quick_export([demo_inputs], dir_target)
+    assert dir_result.output_dir == dir_target.resolve()
+    assert (dir_target / "results.xlsx").is_file()
+    assert verify_bundle(dir_target)["ok"]

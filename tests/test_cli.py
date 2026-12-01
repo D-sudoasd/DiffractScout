@@ -607,3 +607,24 @@ def test_cli_maps_typeerror_to_error_exit_2(
     assert code == 2
     assert captured.err.startswith("ERROR: bad type argument")
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("empty_path", ["", "   "])
+def test_cli_preset_rejects_empty_or_whitespace_paths(
+    tmp_path: Path, capsys, empty_path: str
+) -> None:
+    analysis = resolve_cli_analysis(
+        build_parser().parse_args(["analyze", "sample.cif", "-o", "unused"])
+    )
+    with pytest.raises(ValueError, match="preset path must be a non-empty string"):
+        save_cli_preset(empty_path, analysis.preset_values)
+
+    for argv in (
+        ["preset", "save", "-o", empty_path],
+        ["preset", "show", empty_path],
+        ["analyze", "sample.cif", "-o", str(tmp_path / "out"), "--preset", empty_path],
+    ):
+        assert main(argv) == 2, argv
+        err = capsys.readouterr().err
+        assert "preset path must be a non-empty string" in err
+        assert not (tmp_path / "out").exists()

@@ -147,3 +147,25 @@ def test_dispatch_redacts_mp_api_key_on_error(monkeypatch: pytest.MonkeyPatch, c
     err = capsys.readouterr().err
     assert "[redacted]" in err
     assert "secret-mp-key-999" not in err
+
+
+@pytest.mark.parametrize("exc_type", [RuntimeError, ValueError, OSError, TypeError])
+def test_dispatch_redacts_secrets_across_handled_exceptions(
+    monkeypatch: pytest.MonkeyPatch, capsys, exc_type: type[Exception]
+) -> None:
+    secret_a = "secret-mp-key-alpha"
+    secret_b = "secret-mp-key-beta"
+    inline = "inline-secret-gamma"
+
+    def fail_import(_name: str) -> object:
+        raise exc_type(f"failed for {secret_a}, {secret_b}, api_key={inline}")
+
+    monkeypatch.setenv("MP_API_KEY", secret_a)
+    monkeypatch.setenv("MATERIALS_PROJECT_API_KEY", secret_b)
+    monkeypatch.setattr(launcher.importlib, "import_module", fail_import)
+    assert launcher.dispatch("phasescout", ["Ti"]) == 2
+    err = capsys.readouterr().err
+    assert "[redacted]" in err
+    assert secret_a not in err
+    assert secret_b not in err
+    assert inline not in err
