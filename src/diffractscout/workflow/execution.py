@@ -73,7 +73,10 @@ class Execution:
                 previous = parent / "analyses" / key
                 if previous.exists() and read_json(parent / "environment.json") == read_json(self.root / "environment.json"):
                     verify_checkpoint(previous)
-                    publish_checkpoint(checkpoint, lambda directory: shutil.copytree(previous, directory, dirs_exist_ok=True))
+                    publish_checkpoint(
+                        checkpoint,
+                        lambda directory, prev=previous: shutil.copytree(prev, directory, dirs_exist_ok=True),
+                    )
                     self.store.event("parent_checkpoint_reused", item=path.name, parent_run_id=self.request.parent_run_id)
             if checkpoint.exists():
                 analysis = load_analysis(checkpoint, cif_path=path)
@@ -86,7 +89,10 @@ class Execution:
                 self.store.count("analyses")
                 results, item_diagnostics = _analyze_paths([(path, tensor)], settings)
                 if results:
-                    publish_checkpoint(checkpoint, lambda directory: save_analysis(directory, results[0]))
+                    publish_checkpoint(
+                        checkpoint,
+                        lambda directory, analysis_result=results[0]: save_analysis(directory, analysis_result),
+                    )
             if results:
                 self.analysis_refs.append({"checkpoint": str(checkpoint.relative_to(self.root)), "cif_name": path.name})
                 analyses.extend(results)

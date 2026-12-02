@@ -79,11 +79,17 @@ def prepare(execution, target: Path, *, provider=None, api_key=None) -> PrepareC
             verify_checkpoint(checkpoint)
             execution.store.count("reused")
         else:
-            def write(directory: Path) -> None:
-                result = prepare_cifs(request.composition, directory / "bundle", phases=[phase],
-                    phase_parameters={phase: parameters[phase]} if phase in parameters else {},
-                    templates={phase: templates[phase]} if phase in templates else {},
-                    provider=provider, api_key=api_key, **options)
+            def write(directory: Path, _phase: str = phase) -> None:
+                result = prepare_cifs(
+                    request.composition,
+                    directory / "bundle",
+                    phases=[_phase],
+                    phase_parameters={_phase: parameters[_phase]} if _phase in parameters else {},
+                    templates={_phase: templates[_phase]} if _phase in templates else {},
+                    provider=provider,
+                    api_key=api_key,
+                    **options,
+                )
                 if result.exit_code != 0:
                     raise ValueError("; ".join(record.note for record in result.records))
             try:

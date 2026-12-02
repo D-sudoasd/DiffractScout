@@ -54,7 +54,10 @@ class CheckpointProvider:
                 function = getattr(self.provider, operation)
                 rows = function(argument, **options)
                 rows = [replace(row, source_url=execution.scrub(row.source_url)) for row in rows]
-                publish_checkpoint(target, lambda directory: write_json(directory / "records.json", to_jsonable(rows)))
+                publish_checkpoint(
+                    target,
+                    lambda directory, records=rows: write_json(directory / "records.json", to_jsonable(records)),
+                )
                 execution.store.event("query_completed", item=str(argument), count=len(rows), outcome="records" if rows else "empty")
                 return rows
             except Exception as exc:
@@ -122,14 +125,18 @@ class CheckpointProvider:
                 if row is None:
                     raise RuntimeError("Download attempts produced no result.")
                 if row.status == "ok":
-                    def save(directory: Path) -> None:
+                    def save(
+                        directory: Path,
+                        _temporary: Path = temporary,
+                        _row: DownloadArtifact = row,
+                    ) -> None:
                         # Keep all normalized metadata sidecars; their contents
                         # and every referenced source are verified on reuse.
-                        shutil.copytree(temporary, directory, dirs_exist_ok=True)
-                        payload = execution.scrub(to_jsonable(row))
+                        shutil.copytree(_temporary, directory, dirs_exist_ok=True)
+                        payload = execution.scrub(to_jsonable(_row))
                         for name in ("cif_path", "elasticity_path"):
-                            value = getattr(row, name)
-                            payload[name] = value.relative_to(temporary).as_posix() if value else None
+                            value = getattr(_row, name)
+                            payload[name] = value.relative_to(_temporary).as_posix() if value else None
                         write_json(directory / "artifact.json", payload)
                     publish_checkpoint(target, save)
                     row = artifact_from_dict(read_json(target / "artifact.json"), target)

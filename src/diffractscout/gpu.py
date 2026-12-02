@@ -15,9 +15,11 @@ always prioritized first.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import os
+import threading
 from typing import Any, Literal, Sequence
 
 import gemmi
@@ -25,8 +27,11 @@ import numpy as np
 
 ComputeDevice = Literal["auto", "gpu", "cuda", "opencl", "cpu"]
 COMPUTE_DEVICES = frozenset({"auto", "gpu", "cuda", "opencl", "cpu"})
+_PROFILE_MODELS = frozenset({"pseudo_voigt", "gaussian", "lorentzian"})
 NVIDIA_VENDOR_ID = 0x10DE
 _DEFAULT_MAX_VRAM_WORKSPACE_BYTES = 4 * 1024**3  # Cap single scratch buffer at 4 GiB
+_MAX_OPENCL_CACHE_ENTRIES = 8
+_DOMAIN_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
 
 _OPENCL_KERNEL_SOURCE = r"""
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -182,7 +187,8 @@ class ComputeBackend:
     device_index: int | None = None
 
 
-_OPENCL_RUNTIME_CACHE: dict[tuple[int, int], tuple[Any, Any, dict[str, Any]]] = {}
+_OPENCL_LOCK = threading.RLock()
+_OPENCL_RUNTIME_CACHE: OrderedDict[tuple[int, int], tuple[Any, Any, dict[str, Any]]] = OrderedDict()
 
 
 def default_cpu_workers(task_count: int | None = None, *, cap: int = 16) -> int:
@@ -309,31 +315,38 @@ def _probe_cuda_backend() -> ComputeBackend | None:
 
 
 def _get_opencl_runtime(plat_idx: int, dev_idx: int) -> tuple[Any, Any, dict[str, Any]]:
-    key = (plat_idx, dev_idx)
-    cached = _OPENCL_RUNTIME_CACHE.get(key)
-    if cached is not None:
-        return cached
-    import pyopencl as cl  # type: ignore[import-not-found]
+    key = (int(plat_idx), int(dev_idx))
+    with _OPENCL_LOCK:
+        cached = _OPENCL_RUNTIME_CACHE.get(key)
+        if cached is not None:
+            _OPENCL_RUNTIME_CACHE.move_to_end(key)
+            return cached
+        import pyopencl as cl  # type: ignore[import-not-found]
 
-    dev = cl.get_platforms()[plat_idx].get_devices()[dev_idx]
-    ctx = cl.Context(devices=[dev])
-    queue = cl.CommandQueue(ctx)
-    program = cl.Program(ctx, _OPENCL_KERNEL_SOURCE).build()
-    kernels = {
-        "sf_sq": cl.Kernel(program, "eval_sf_sq_fp64"),
-        "profile": cl.Kernel(program, "eval_profile_fp64"),
-        "gram": cl.Kernel(program, "eval_gram_fp64"),
-    }
-    _OPENCL_RUNTIME_CACHE[key] = (ctx, queue, kernels)
-    return ctx, queue, kernels
+        dev = cl.get_platforms()[key[0]].get_devices()[key[1]]
+        ctx = cl.Context(devices=[dev])
+        queue = cl.CommandQueue(ctx)
+        program = cl.Program(ctx, _OPENCL_KERNEL_SOURCE).build()
+        kernels = {
+            "sf_sq": cl.Kernel(program, "eval_sf_sq_fp64"),
+            "profile": cl.Kernel(program, "eval_profile_fp64"),
+            "gram": cl.Kernel(program, "eval_gram_fp64"),
+        }
+        _OPENCL_RUNTIME_CACHE[key] = (ctx, queue, kernels)
+        while len(_OPENCL_RUNTIME_CACHE) > _MAX_OPENCL_CACHE_ENTRIES:
+            _OPENCL_RUNTIME_CACHE.popitem(last=False)
+        return ctx, queue, kernels
 
 
 def _probe_opencl_backend() -> ComputeBackend | None:
     try:
-        candidates = [c for c in rank_opencl_devices() if c.fp64_supported]
+        # Reject shared-RAM iGPUs (e.g. AMD gfx1036, 1 CU) so discrete GPUs are selected
+        # or computation falls back cleanly to multi-core CPU float64.
+        candidates = [
+            c for c in rank_opencl_devices() if c.fp64_supported and not c.host_unified_memory
+        ]
         if not candidates:
             return None
-        # Prefer discrete GPU; only use integrated iGPU if explicitly requested and fp64-capable
         best = candidates[0]
         _get_opencl_runtime(best.platform_index, best.device_index)
         mem = max(best.global_mem_size, 256 * 1024**2)
@@ -430,10 +443,12 @@ def _extract_it92_symmetry_tables(
 
     for site in sites:
         occ = float(site.occ)
-        if occ <= 0.0:
+        if not math.isfinite(occ) or occ <= 0.0:
             continue
         atomic_num = int(site.element.atomic_number)
         u_iso = float(site.u_iso)
+        if not math.isfinite(u_iso):
+            return None
         sp_key = (atomic_num, u_iso)
         sp_index = species_map.get(sp_key)
         if sp_index is None:
@@ -510,6 +525,36 @@ def _sf_sq_cpu_numpy(
     return out
 
 
+def _validate_sf_inputs(
+    hkls: Sequence[tuple[int, int, int]] | np.ndarray,
+    d_spacings: Sequence[float] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    raw_hkls = np.asarray(hkls, dtype=np.float64)
+    if raw_hkls.size == 0:
+        if raw_hkls.ndim > 2 or (raw_hkls.ndim == 2 and raw_hkls.shape[1] != 3):
+            raise ValueError(f"hkls must have shape (N, 3); got {raw_hkls.shape}.")
+        hkl_arr = np.empty((0, 3), dtype=np.float64)
+    else:
+        if raw_hkls.ndim != 2 or raw_hkls.shape[1] != 3:
+            raise ValueError(f"hkls must have shape (N, 3); got {raw_hkls.shape}.")
+        hkl_arr = np.ascontiguousarray(raw_hkls, dtype=np.float64)
+
+    raw_d = np.asarray(d_spacings, dtype=np.float64)
+    if raw_d.ndim != 1:
+        raise ValueError(f"d_spacings must be a 1D sequence; got shape {raw_d.shape}.")
+    d_arr = np.ascontiguousarray(raw_d, dtype=np.float64)
+
+    if hkl_arr.shape[0] != d_arr.shape[0]:
+        raise ValueError(
+            f"hkls length ({hkl_arr.shape[0]}) must match d_spacings length ({d_arr.shape[0]})."
+        )
+    if hkl_arr.size > 0 and not np.all(np.isfinite(hkl_arr)):
+        raise ValueError("hkls must contain finite numeric Miller indices.")
+    if d_arr.size > 0 and (not np.all(np.isfinite(d_arr)) or np.any(d_arr <= 0.0)):
+        raise ValueError("d_spacings must contain finite positive values.")
+    return hkl_arr, d_arr
+
+
 def compute_structure_factors_sq(
     scattering: gemmi.SmallStructure,
     space_group: gemmi.SpaceGroup,
@@ -519,8 +564,7 @@ def compute_structure_factors_sq(
     device: str | None = "auto",
 ) -> tuple[np.ndarray, str]:
     """Evaluate kinematic X-ray ``|F_hkl|^2`` in ``float64`` on GPU (default) or CPU."""
-    hkl_arr = np.ascontiguousarray(hkls, dtype=np.float64).reshape(-1, 3)
-    d_arr = np.ascontiguousarray(d_spacings, dtype=np.float64).reshape(-1)
+    hkl_arr, d_arr = _validate_sf_inputs(hkls, d_spacings)
     n_hkl = hkl_arr.shape[0]
     backend = resolve_compute_backend(device)
     if n_hkl == 0:
@@ -572,12 +616,14 @@ def compute_structure_factors_sq(
                         im_tot = cp.sum(f_s_gpu * (cp.sin(angles) @ w_gpu), axis=1)
                         out[pos : pos + step] = cp.asnumpy(re_tot * re_tot + im_tot * im_tot)
                         pos += step
-                    except MemoryError:
+                    except (MemoryError, cp.cuda.memory.OutOfMemoryError):
                         cp.get_default_memory_pool().free_all_blocks()
                         if chunk <= 64:
                             raise
                         chunk = max(64, chunk // 2)
                 return out, "cuda"
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -590,9 +636,6 @@ def compute_structure_factors_sq(
             )
             mf = cl.mem_flags
             xyz_m_3 = np.ascontiguousarray(xyz_3_m.T, dtype=np.float64)
-            xyz_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=xyz_m_3)
-            occ_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=occ_arr)
-            idx_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sp_idx_arr)
             chunk = vram_chunk_rows(
                 xyz_m_3.shape[0],
                 free_mem_bytes=backend.free_mem_bytes,
@@ -600,36 +643,42 @@ def compute_structure_factors_sq(
                 overhead_factor=2.0,
             )
             out = np.empty(n_hkl, dtype=np.float64)
-            pos = 0
-            while pos < n_hkl:
-                step = min(chunk, n_hkl - pos)
-                h_sub = np.ascontiguousarray(hkl_arr[pos : pos + step], dtype=np.float64)
-                f_sub = np.ascontiguousarray(
-                    _eval_species_form_factors(d_arr[pos : pos + step], species_defs),
-                    dtype=np.float64,
-                )
-                out_sub = np.empty(step, dtype=np.float64)
-                h_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=h_sub)
-                f_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=f_sub)
-                out_buf = cl.Buffer(ctx, mf.WRITE_ONLY, out_sub.nbytes)
-                kernels["sf_sq"](
-                    queue,
-                    (int(step),),
-                    None,
-                    np.int32(step),
-                    np.int32(len(species_defs)),
-                    np.int32(xyz_m_3.shape[0]),
-                    h_buf,
-                    f_buf,
-                    xyz_buf,
-                    occ_buf,
-                    idx_buf,
-                    out_buf,
-                )
-                cl.enqueue_copy(queue, out_sub, out_buf).wait()
-                out[pos : pos + step] = out_sub
-                pos += step
+            with _OPENCL_LOCK:
+                xyz_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=xyz_m_3)
+                occ_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=occ_arr)
+                idx_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sp_idx_arr)
+                pos = 0
+                while pos < n_hkl:
+                    step = min(chunk, n_hkl - pos)
+                    h_sub = np.ascontiguousarray(hkl_arr[pos : pos + step], dtype=np.float64)
+                    f_sub = np.ascontiguousarray(
+                        _eval_species_form_factors(d_arr[pos : pos + step], species_defs),
+                        dtype=np.float64,
+                    )
+                    out_sub = np.empty(step, dtype=np.float64)
+                    h_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=h_sub)
+                    f_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=f_sub)
+                    out_buf = cl.Buffer(ctx, mf.WRITE_ONLY, out_sub.nbytes)
+                    kernels["sf_sq"](
+                        queue,
+                        (int(step),),
+                        None,
+                        np.int32(step),
+                        np.int32(len(species_defs)),
+                        np.int32(xyz_m_3.shape[0]),
+                        h_buf,
+                        f_buf,
+                        xyz_buf,
+                        occ_buf,
+                        idx_buf,
+                        out_buf,
+                    )
+                    cl.enqueue_copy(queue, out_sub, out_buf).wait()
+                    out[pos : pos + step] = out_sub
+                    pos += step
             return out, "opencl"
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -678,13 +727,40 @@ def compute_powder_profile(
     normalize_max: float | None = 100.0,
 ) -> tuple[np.ndarray, str]:
     """Synthesize a broadened ``float64`` powder profile on GPU (default) or CPU."""
-    grid_arr = np.ascontiguousarray(grid, dtype=np.float64).reshape(-1)
+    if profile_model not in _PROFILE_MODELS:
+        choices = ", ".join(sorted(_PROFILE_MODELS))
+        raise ValueError(f"Unknown profile_model {profile_model!r}; choose one of: {choices}.")
+    fwhm = float(fwhm_deg)
+    if not math.isfinite(fwhm) or fwhm <= 0.0:
+        raise ValueError(f"fwhm_deg must be a finite positive number; got {fwhm_deg!r}.")
+    eta = float(profile_eta)
+    if not math.isfinite(eta) or not (0.0 <= eta <= 1.0):
+        raise ValueError(f"profile_eta must be finite and in [0, 1]; got {profile_eta!r}.")
+    if normalize_max is not None:
+        norm_target = float(normalize_max)
+        if not math.isfinite(norm_target) or norm_target < 0.0:
+            raise ValueError(f"normalize_max must be None or a finite non-negative number; got {normalize_max!r}.")
+    else:
+        norm_target = None
+
+    grid_raw = np.asarray(grid, dtype=np.float64)
+    if grid_raw.ndim != 1:
+        raise ValueError(f"grid must be 1D; got shape {grid_raw.shape}.")
+    grid_arr = np.ascontiguousarray(grid_raw, dtype=np.float64)
+
+    c_raw = np.asarray(centers, dtype=np.float64)
+    w_raw = np.asarray(weights, dtype=np.float64)
+    if c_raw.ndim != 1 or w_raw.ndim != 1:
+        raise ValueError(f"centers and weights must be 1D; got shapes {c_raw.shape} and {w_raw.shape}.")
+    if c_raw.shape != w_raw.shape:
+        raise ValueError(
+            f"centers length ({c_raw.shape[0]}) must match weights length ({w_raw.shape[0]})."
+        )
+
     backend = resolve_compute_backend(device)
     if grid_arr.size == 0:
         return np.empty(0, dtype=np.float64), backend.kind
 
-    c_raw = np.asarray(centers, dtype=np.float64).reshape(-1)
-    w_raw = np.asarray(weights, dtype=np.float64).reshape(-1)
     valid = np.isfinite(w_raw) & np.isfinite(c_raw)
     c_arr = np.ascontiguousarray(c_raw[valid], dtype=np.float64)
     w_arr = np.ascontiguousarray(w_raw[valid], dtype=np.float64)
@@ -711,10 +787,9 @@ def compute_powder_profile(
                 )
                 g_gpu = cp.asarray(grid_arr, dtype=cp.float64)
                 acc_gpu = cp.zeros(grid_arr.size, dtype=cp.float64)
-                sigma = float(fwhm_deg) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-                gamma = 0.5 * float(fwhm_deg)
+                sigma = fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+                gamma = 0.5 * fwhm
                 gamma2 = gamma * gamma
-                eta = float(profile_eta)
 
                 pos = 0
                 while pos < c_arr.size:
@@ -733,13 +808,15 @@ def compute_powder_profile(
                             )
                         acc_gpu += basis @ w_gpu
                         pos += step
-                    except MemoryError:
+                    except (MemoryError, cp.cuda.memory.OutOfMemoryError):
                         cp.get_default_memory_pool().free_all_blocks()
                         if peak_chunk <= 16:
                             raise
                         peak_chunk = max(16, peak_chunk // 2)
                 profile = cp.asnumpy(acc_gpu)
                 used_backend = "cuda"
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             profile = None
 
@@ -752,46 +829,108 @@ def compute_powder_profile(
             )
             mf = cl.mem_flags
             model_code = 1 if profile_model == "gaussian" else (2 if profile_model == "lorentzian" else 0)
-            g_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=grid_arr)
             acc_host = np.zeros(grid_arr.size, dtype=np.float64)
-            acc_buf = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=acc_host)
             peak_chunk = 4096
-            for pos in range(0, c_arr.size, peak_chunk):
-                c_sub = np.ascontiguousarray(c_arr[pos : pos + peak_chunk], dtype=np.float64)
-                w_sub = np.ascontiguousarray(w_arr[pos : pos + peak_chunk], dtype=np.float64)
-                c_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
-                w_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
-                kernels["profile"](
-                    queue,
-                    (int(grid_arr.size),),
-                    None,
-                    np.int32(grid_arr.size),
-                    np.int32(c_sub.size),
-                    np.int32(model_code),
-                    np.float64(fwhm_deg),
-                    np.float64(profile_eta),
-                    g_buf,
-                    c_buf,
-                    w_buf,
-                    acc_buf,
-                )
-            cl.enqueue_copy(queue, acc_host, acc_buf).wait()
+            with _OPENCL_LOCK:
+                g_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=grid_arr)
+                acc_buf = cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=acc_host)
+                for pos in range(0, c_arr.size, peak_chunk):
+                    c_sub = np.ascontiguousarray(c_arr[pos : pos + peak_chunk], dtype=np.float64)
+                    w_sub = np.ascontiguousarray(w_arr[pos : pos + peak_chunk], dtype=np.float64)
+                    c_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
+                    w_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
+                    kernels["profile"](
+                        queue,
+                        (int(grid_arr.size),),
+                        None,
+                        np.int32(grid_arr.size),
+                        np.int32(c_sub.size),
+                        np.int32(model_code),
+                        np.float64(fwhm),
+                        np.float64(eta),
+                        g_buf,
+                        c_buf,
+                        w_buf,
+                        acc_buf,
+                    )
+                cl.enqueue_copy(queue, acc_host, acc_buf).wait()
             profile = acc_host
             used_backend = "opencl"
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             profile = None
 
     if profile is None:
-        profile = _profile_cpu_numpy(
-            grid_arr, c_arr, w_arr, float(fwhm_deg), profile_model, float(profile_eta)
-        )
+        profile = _profile_cpu_numpy(grid_arr, c_arr, w_arr, fwhm, profile_model, eta)
         used_backend = "cpu"
 
-    if normalize_max is not None and profile.size:
+    if norm_target is not None and profile.size:
         peak_max = float(np.max(profile))
         if peak_max > 0.0:
-            profile = profile / peak_max * float(normalize_max)
+            profile = profile / peak_max * norm_target
     return profile, used_backend
+
+
+def _safe_row_norms_numpy(mat: np.ndarray) -> np.ndarray:
+    max_abs = np.max(np.abs(mat), axis=1)
+    safe_scale = np.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = np.where((max_abs > 0.0)[:, None], mat / safe_scale[:, None], 0.0)
+    return np.linalg.norm(scaled, axis=1) * max_abs
+
+
+def _unit_rows_numpy(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    max_abs = np.max(np.abs(mat), axis=1)
+    safe_scale = np.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = np.where((max_abs > 0.0)[:, None], mat / safe_scale[:, None], 0.0)
+    scaled_norms = np.linalg.norm(scaled, axis=1)
+    safe_sn = np.where(scaled_norms > 0.0, scaled_norms, 1.0)
+    unit = np.ascontiguousarray(
+        np.where((scaled_norms > 0.0)[:, None], scaled / safe_sn[:, None], 0.0),
+        dtype=np.float64,
+    )
+    return unit, scaled_norms * max_abs
+
+
+def _unit_vector_numpy(vec: np.ndarray) -> tuple[np.ndarray, float]:
+    max_abs = float(np.max(np.abs(vec))) if vec.size else 0.0
+    if max_abs <= 0.0:
+        return np.zeros_like(vec, dtype=np.float64), 0.0
+    scaled = vec / max_abs
+    scaled_norm = float(np.linalg.norm(scaled))
+    if scaled_norm <= 0.0:
+        return np.zeros_like(vec, dtype=np.float64), 0.0
+    return np.ascontiguousarray(scaled / scaled_norm, dtype=np.float64), scaled_norm * max_abs
+
+
+def _reference_fit_metrics_numpy(
+    clean_mat: np.ndarray,
+    m_norms: np.ndarray,
+    ref_vec: np.ndarray,
+    r_norm: float,
+    raw_cos_ref: np.ndarray,
+) -> dict[str, np.ndarray]:
+    safe_m_norms = np.where(m_norms > 0.0, m_norms, 1.0)
+    scales = np.where(
+        (m_norms > 0.0) & (r_norm > 0.0),
+        np.maximum(0.0, raw_cos_ref * (r_norm / safe_m_norms)),
+        0.0,
+    )
+    diff = scales[:, None] * clean_mat - ref_vec[None, :]
+    diff_norms = _safe_row_norms_numpy(diff)
+    rmse = diff_norms / math.sqrt(clean_mat.shape[1])
+    ref_span = float(np.max(ref_vec) - np.min(ref_vec))
+    nrmse = rmse / ref_span if ref_span > 0.0 else np.full_like(rmse, np.nan)
+    r_pct = (
+        100.0 * (diff_norms / r_norm)
+        if r_norm > 0.0
+        else np.full_like(rmse, np.nan)
+    )
+    return {
+        "optimal_scale": scales,
+        "nrmse": nrmse,
+        "profile_r_pct": r_pct,
+    }
 
 
 def correlate_profile_matrix(
@@ -812,13 +951,15 @@ def correlate_profile_matrix(
     finite_mask = np.all(np.isfinite(mat), axis=0)
     ref_vec: np.ndarray | None = None
     if reference_profile is not None:
-        ref_raw = np.asarray(reference_profile, dtype=np.float64).reshape(-1)
+        ref_raw = np.asarray(reference_profile, dtype=np.float64)
+        if ref_raw.ndim != 1:
+            raise ValueError(f"reference_profile must be 1D; got shape {ref_raw.shape}.")
         if ref_raw.shape[0] != mat.shape[1]:
             raise ValueError(
                 f"reference_profile length ({ref_raw.shape[0]}) must match candidate_matrix columns ({mat.shape[1]})."
             )
         finite_mask &= np.isfinite(ref_raw)
-        ref_vec = ref_raw[finite_mask]
+        ref_vec = np.ascontiguousarray(ref_raw[finite_mask], dtype=np.float64)
 
     valid_points = int(np.count_nonzero(finite_mask))
     if valid_points < 2:
@@ -826,21 +967,38 @@ def correlate_profile_matrix(
 
     clean_mat = np.ascontiguousarray(mat[:, finite_mask], dtype=np.float64)
     backend = resolve_compute_backend(device)
-    used_backend = "cpu"
 
     if backend.kind == "cuda":
         try:
             import cupy as cp  # type: ignore[import-not-found]
 
             with cp.cuda.Device(backend.device_index or 0):
+                def _cp_unit_rows(arr: Any) -> tuple[Any, Any]:
+                    max_abs = cp.max(cp.abs(arr), axis=1)
+                    safe_scale = cp.where(max_abs > 0.0, max_abs, 1.0)
+                    scaled = cp.where((max_abs > 0.0)[:, None], arr / safe_scale[:, None], 0.0)
+                    sn = cp.linalg.norm(scaled, axis=1)
+                    safe_sn = cp.where(sn > 0.0, sn, 1.0)
+                    unit = cp.where((sn > 0.0)[:, None], scaled / safe_sn[:, None], 0.0)
+                    return unit, sn * max_abs
+
+                def _cp_unit_vec(vec: Any) -> tuple[Any, float]:
+                    max_abs = float(cp.max(cp.abs(vec)).get())
+                    if max_abs <= 0.0:
+                        return cp.zeros_like(vec), 0.0
+                    scaled = vec / max_abs
+                    sn = float(cp.linalg.norm(scaled).get())
+                    if sn <= 0.0:
+                        return cp.zeros_like(vec), 0.0
+                    return scaled / sn, sn * max_abs
+
                 m_gpu = cp.asarray(clean_mat, dtype=cp.float64)
-                norms = cp.linalg.norm(m_gpu, axis=1, keepdims=True)
-                unit_m = cp.where(norms > 0.0, m_gpu / cp.maximum(norms, 1e-300), 0.0)
+                unit_m, m_norms = _cp_unit_rows(m_gpu)
+                safe_m_norms = cp.where(m_norms > 0.0, m_norms, 1.0)
                 cosine_mat = cp.clip(unit_m @ unit_m.T, -1.0, 1.0)
 
                 centered = m_gpu - cp.mean(m_gpu, axis=1, keepdims=True)
-                c_norms = cp.linalg.norm(centered, axis=1, keepdims=True)
-                unit_c = cp.where(c_norms > 0.0, centered / cp.maximum(c_norms, 1e-300), 0.0)
+                unit_c, _ = _cp_unit_rows(centered)
                 pearson_mat = cp.clip(unit_c @ unit_c.T, -1.0, 1.0)
 
                 result: dict[str, Any] = {
@@ -851,25 +1009,26 @@ def correlate_profile_matrix(
                 }
                 if ref_vec is not None:
                     r_gpu = cp.asarray(ref_vec, dtype=cp.float64)
-                    r_norm = float(cp.linalg.norm(r_gpu).get())
-                    r_unit = r_gpu / max(r_norm, 1e-300) if r_norm > 0.0 else cp.zeros_like(r_gpu)
-                    cos_ref = cp.clip(unit_m @ r_unit, -1.0, 1.0)
+                    r_unit, r_norm = _cp_unit_vec(r_gpu)
+                    raw_cos_ref = unit_m @ r_unit
+                    cos_ref = cp.clip(raw_cos_ref, -1.0, 1.0)
 
-                    r_cent = r_gpu - cp.mean(r_gpu)
-                    rc_norm = float(cp.linalg.norm(r_cent).get())
-                    rc_unit = r_cent / max(rc_norm, 1e-300) if rc_norm > 0.0 else cp.zeros_like(r_cent)
+                    rc_unit, _ = _cp_unit_vec(r_gpu - cp.mean(r_gpu))
                     pear_ref = cp.clip(unit_c @ rc_unit, -1.0, 1.0)
 
-                    denom = cp.sum(m_gpu * m_gpu, axis=1)
-                    scales = cp.where(denom > 0.0, cp.maximum(0.0, (m_gpu @ r_gpu) / cp.maximum(denom, 1e-300)), 0.0)
+                    scales = cp.where(
+                        (m_norms > 0.0) & (r_norm > 0.0),
+                        cp.maximum(0.0, raw_cos_ref * (r_norm / safe_m_norms)),
+                        0.0,
+                    )
                     diff = scales[:, None] * m_gpu - r_gpu[None, :]
-                    rmse = cp.sqrt(cp.mean(diff * diff, axis=1))
+                    _, diff_norms = _cp_unit_rows(diff)
+                    rmse = diff_norms / math.sqrt(valid_points)
                     ref_span = float((cp.max(r_gpu) - cp.min(r_gpu)).get())
                     nrmse = rmse / ref_span if ref_span > 0.0 else cp.full_like(rmse, np.nan)
-                    r_denom = float(cp.sum(r_gpu * r_gpu).get())
                     r_pct = (
-                        100.0 * cp.sqrt(cp.sum(diff * diff, axis=1) / r_denom)
-                        if r_denom > 0.0
+                        100.0 * (diff_norms / r_norm)
+                        if r_norm > 0.0
                         else cp.full_like(rmse, np.nan)
                     )
                     result.update(
@@ -882,8 +1041,14 @@ def correlate_profile_matrix(
                         }
                     )
                 return result
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
+
+    unit_m_np, m_norms_np = _unit_rows_numpy(clean_mat)
+    centered_np = clean_mat - np.mean(clean_mat, axis=1, keepdims=True)
+    unit_c_np, _ = _unit_rows_numpy(centered_np)
 
     if backend.kind == "opencl":
         try:
@@ -893,41 +1058,31 @@ def correlate_profile_matrix(
                 int(backend.platform_index or 0), int(backend.device_index or 0)
             )
             mf = cl.mem_flags
-            norms_cl = np.linalg.norm(clean_mat, axis=1, keepdims=True)
-            unit_m_cl = np.ascontiguousarray(
-                np.where(norms_cl > 0.0, clean_mat / np.maximum(norms_cl, 1e-300), 0.0),
-                dtype=np.float64,
-            )
-            centered_cl = clean_mat - np.mean(clean_mat, axis=1, keepdims=True)
-            c_norms_cl = np.linalg.norm(centered_cl, axis=1, keepdims=True)
-            unit_c_cl = np.ascontiguousarray(
-                np.where(c_norms_cl > 0.0, centered_cl / np.maximum(c_norms_cl, 1e-300), 0.0),
-                dtype=np.float64,
-            )
 
             def _cl_gram(a_arr: np.ndarray, b_arr: np.ndarray) -> np.ndarray:
                 ra, cols = a_arr.shape
                 rb = b_arr.shape[0]
                 out_g = np.empty((ra, rb), dtype=np.float64)
-                a_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
-                b_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=b_arr)
-                o_buf = cl.Buffer(ctx, mf.WRITE_ONLY, out_g.nbytes)
-                kernels["gram"](
-                    queue,
-                    (int(ra), int(rb)),
-                    None,
-                    np.int32(ra),
-                    np.int32(rb),
-                    np.int32(cols),
-                    a_buf,
-                    b_buf,
-                    o_buf,
-                )
-                cl.enqueue_copy(queue, out_g, o_buf).wait()
+                with _OPENCL_LOCK:
+                    a_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
+                    b_buf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=b_arr)
+                    o_buf = cl.Buffer(ctx, mf.WRITE_ONLY, out_g.nbytes)
+                    kernels["gram"](
+                        queue,
+                        (int(ra), int(rb)),
+                        None,
+                        np.int32(ra),
+                        np.int32(rb),
+                        np.int32(cols),
+                        a_buf,
+                        b_buf,
+                        o_buf,
+                    )
+                    cl.enqueue_copy(queue, out_g, o_buf).wait()
                 return out_g
 
-            cosine_cl = np.clip(_cl_gram(unit_m_cl, unit_m_cl), -1.0, 1.0)
-            pearson_cl = np.clip(_cl_gram(unit_c_cl, unit_c_cl), -1.0, 1.0)
+            cosine_cl = np.clip(_cl_gram(unit_m_np, unit_m_np), -1.0, 1.0)
+            pearson_cl = np.clip(_cl_gram(unit_c_np, unit_c_np), -1.0, 1.0)
             res_cl: dict[str, Any] = {
                 "pairwise_pearson": pearson_cl,
                 "pairwise_cosine": cosine_cl,
@@ -935,93 +1090,48 @@ def correlate_profile_matrix(
                 "compute_backend": "opencl",
             }
             if ref_vec is not None:
-                r_norm = float(np.linalg.norm(ref_vec))
-                r_unit = np.ascontiguousarray(
-                    (ref_vec / max(r_norm, 1e-300) if r_norm > 0.0 else np.zeros_like(ref_vec))[None, :],
-                    dtype=np.float64,
-                )
-                r_cent = ref_vec - np.mean(ref_vec)
-                rc_norm = float(np.linalg.norm(r_cent))
-                rc_unit = np.ascontiguousarray(
-                    (r_cent / max(rc_norm, 1e-300) if rc_norm > 0.0 else np.zeros_like(r_cent))[None, :],
-                    dtype=np.float64,
-                )
-                cos_ref_cl = np.clip(_cl_gram(unit_m_cl, r_unit)[:, 0], -1.0, 1.0)
-                pear_ref_cl = np.clip(_cl_gram(unit_c_cl, rc_unit)[:, 0], -1.0, 1.0)
-                dots_cl = _cl_gram(clean_mat, np.ascontiguousarray(ref_vec[None, :], dtype=np.float64))[:, 0]
-                denom_cl = np.sum(clean_mat * clean_mat, axis=1)
-                scales_cl = np.where(
-                    denom_cl > 0.0, np.maximum(0.0, dots_cl / np.maximum(denom_cl, 1e-300)), 0.0
-                )
-                diff_cl = scales_cl[:, None] * clean_mat - ref_vec[None, :]
-                rmse_cl = np.sqrt(np.mean(diff_cl * diff_cl, axis=1))
-                ref_span = float(np.max(ref_vec) - np.min(ref_vec))
-                nrmse_cl = rmse_cl / ref_span if ref_span > 0.0 else np.full_like(rmse_cl, np.nan)
-                r_denom = float(np.sum(ref_vec * ref_vec))
-                r_pct_cl = (
-                    100.0 * np.sqrt(np.sum(diff_cl * diff_cl, axis=1) / r_denom)
-                    if r_denom > 0.0
-                    else np.full_like(rmse_cl, np.nan)
+                r_unit, r_norm = _unit_vector_numpy(ref_vec)
+                rc_unit, _ = _unit_vector_numpy(ref_vec - np.mean(ref_vec))
+                raw_cos_cl = _cl_gram(unit_m_np, np.ascontiguousarray(r_unit[None, :]))[:, 0]
+                cos_ref_cl = np.clip(raw_cos_cl, -1.0, 1.0)
+                pear_ref_cl = np.clip(
+                    _cl_gram(unit_c_np, np.ascontiguousarray(rc_unit[None, :]))[:, 0], -1.0, 1.0
                 )
                 res_cl.update(
                     {
                         "reference_pearson": pear_ref_cl,
                         "reference_cosine": cos_ref_cl,
-                        "optimal_scale": scales_cl,
-                        "nrmse": nrmse_cl,
-                        "profile_r_pct": r_pct_cl,
+                        **_reference_fit_metrics_numpy(
+                            clean_mat, m_norms_np, ref_vec, r_norm, raw_cos_cl
+                        ),
                     }
                 )
             return res_cl
+        except _DOMAIN_VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
-    norms_np = np.linalg.norm(clean_mat, axis=1, keepdims=True)
-    unit_m_np = np.where(norms_np > 0.0, clean_mat / np.maximum(norms_np, 1e-300), 0.0)
     cosine_np = np.clip(unit_m_np @ unit_m_np.T, -1.0, 1.0)
-
-    centered_np = clean_mat - np.mean(clean_mat, axis=1, keepdims=True)
-    c_norms_np = np.linalg.norm(centered_np, axis=1, keepdims=True)
-    unit_c_np = np.where(c_norms_np > 0.0, centered_np / np.maximum(c_norms_np, 1e-300), 0.0)
     pearson_np = np.clip(unit_c_np @ unit_c_np.T, -1.0, 1.0)
 
     result_np: dict[str, Any] = {
         "pairwise_pearson": pearson_np,
         "pairwise_cosine": cosine_np,
         "matched_grid_points": valid_points,
-        "compute_backend": used_backend,
+        "compute_backend": "cpu",
     }
     if ref_vec is not None:
-        r_norm = float(np.linalg.norm(ref_vec))
-        r_unit = ref_vec / max(r_norm, 1e-300) if r_norm > 0.0 else np.zeros_like(ref_vec)
-        cos_ref_np = np.clip(unit_m_np @ r_unit, -1.0, 1.0)
-
-        r_cent = ref_vec - np.mean(ref_vec)
-        rc_norm = float(np.linalg.norm(r_cent))
-        rc_unit = r_cent / max(rc_norm, 1e-300) if rc_norm > 0.0 else np.zeros_like(r_cent)
-        pear_ref_np = np.clip(unit_c_np @ rc_unit, -1.0, 1.0)
-
-        denom_np = np.sum(clean_mat * clean_mat, axis=1)
-        scales_np = np.where(
-            denom_np > 0.0, np.maximum(0.0, (clean_mat @ ref_vec) / np.maximum(denom_np, 1e-300)), 0.0
-        )
-        diff_np = scales_np[:, None] * clean_mat - ref_vec[None, :]
-        rmse_np = np.sqrt(np.mean(diff_np * diff_np, axis=1))
-        ref_span = float(np.max(ref_vec) - np.min(ref_vec))
-        nrmse_np = rmse_np / ref_span if ref_span > 0.0 else np.full_like(rmse_np, np.nan)
-        r_denom = float(np.sum(ref_vec * ref_vec))
-        r_pct_np = (
-            100.0 * np.sqrt(np.sum(diff_np * diff_np, axis=1) / r_denom)
-            if r_denom > 0.0
-            else np.full_like(rmse_np, np.nan)
-        )
+        r_unit, r_norm = _unit_vector_numpy(ref_vec)
+        rc_unit, _ = _unit_vector_numpy(ref_vec - np.mean(ref_vec))
+        raw_cos_np = unit_m_np @ r_unit
         result_np.update(
             {
-                "reference_pearson": pearson_np if ref_vec is None else pear_ref_np,
-                "reference_cosine": cos_ref_np,
-                "optimal_scale": scales_np,
-                "nrmse": nrmse_np,
-                "profile_r_pct": r_pct_np,
+                "reference_pearson": np.clip(unit_c_np @ rc_unit, -1.0, 1.0),
+                "reference_cosine": np.clip(raw_cos_np, -1.0, 1.0),
+                **_reference_fit_metrics_numpy(
+                    clean_mat, m_norms_np, ref_vec, r_norm, raw_cos_np
+                ),
             }
         )
     return result_np

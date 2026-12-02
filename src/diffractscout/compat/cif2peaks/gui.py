@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 from collections.abc import Callable
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -595,13 +595,13 @@ def _display_name_for_path(path: Path, display_name_lookup: Mapping[Path, str]) 
 
 
 def _apply_display_names_to_phases(
-    phases: Sequence[object],
+    phases: Sequence[Any],
     display_names: Mapping[str | Path, str] | None,
 ) -> None:
     lookup = _resolved_display_name_lookup(display_names)
     for phase in phases:
-        phase_path = getattr(phase, "cif_path")
-        setattr(phase, "phase_name", _display_name_for_path(phase_path, lookup))
+        phase_path = phase.cif_path
+        phase.phase_name = _display_name_for_path(phase_path, lookup)
 
 
 def _resolved_elastic_constants_lookup(
@@ -620,13 +620,13 @@ def _resolved_elastic_constants_lookup(
 
 
 def _apply_elastic_constants_to_phases(
-    phases: Sequence[object],
+    phases: Sequence[Any],
     elastic_constants: Mapping[str | Path, ElasticConstants] | None,
 ) -> None:
     lookup = _resolved_elastic_constants_lookup(elastic_constants)
     for phase in phases:
-        phase_path = Path(getattr(phase, "cif_path")).expanduser().resolve()
-        setattr(phase, "elastic_constants", lookup.get(phase_path))
+        phase_path = Path(phase.cif_path).expanduser().resolve()
+        phase.elastic_constants = lookup.get(phase_path)
 
 
 def _phase_elastic_status_text(phase: object) -> str:

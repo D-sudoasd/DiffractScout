@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from numbers import Real
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -299,7 +299,7 @@ class ResultView(_FrameBase):
             ("warnings", "results_warnings"),
             ("errors", "results_errors"),
         )
-        for column, (name, key) in enumerate(count_keys):
+        for column, (name, _key) in enumerate(count_keys):
             self._summary.columnconfigure(column, weight=1, uniform="results-count")
             card = ttk.Frame(self._summary, style="Card.TFrame", padding=(8, 4))
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 5, 0))
@@ -476,9 +476,8 @@ class ResultView(_FrameBase):
         )
         self._bind_event(self._notebook, "<<NotebookTabChanged>>", self._on_tab_changed)
 
-    def _bind_event(self, widget: object, sequence: str, callback: Callable[..., object]) -> None:
-        bind = getattr(widget, "bind")
-        func_id = bind(sequence, callback, add="+")
+    def _bind_event(self, widget: Any, sequence: str, callback: Callable[..., object]) -> None:
+        func_id = widget.bind(sequence, callback, add="+")
         if func_id:
             self._bindings.append((widget, sequence, str(func_id)))
 

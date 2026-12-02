@@ -33,13 +33,13 @@ def _is_near_ratio(
 ) -> bool:
     if len(amounts) != len(target):
         return False
-    if any(a <= 0 or t <= 0 for a, t in zip(amounts, target)):
+    if any(a <= 0 or t <= 0 for a, t in zip(amounts, target, strict=True)):
         return False
     scale = amounts[0] / target[0]
     if scale <= 0:
         return False
     return all(
-        abs(a - t * scale) <= tol * max(t * scale, 1e-9) for a, t in zip(amounts, target)
+        abs(a - t * scale) <= tol * max(t * scale, 1e-9) for a, t in zip(amounts, target, strict=True)
     )
 
 

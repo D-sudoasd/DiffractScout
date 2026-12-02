@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -263,3 +264,195 @@ def test_multi_cif_candidate_correlation_and_nan_masking() -> None:
         device="auto",
     )
     assert corr_direct["matched_grid_points"] == beta_analysis.two_theta_grid.size - 15
+
+
+def test_opencl_probe_rejects_integrated_only_igpu(monkeypatch) -> None:
+    """Even if no discrete GPU is exposed, AMD gfx1036 iGPU must be rejected in favor of CPU."""
+    import diffractscout.gpu as gpu_mod
+
+    igpu_candidate = gpu_mod.OpenCLDeviceCandidate(
+        platform_index=0,
+        device_index=0,
+        platform_name="AMD Accelerated Parallel Processing",
+        device_name="gfx1036",
+        vendor_id=0x1002,
+        host_unified_memory=True,
+        max_compute_units=1,
+        global_mem_size=int(36.03 * 1024**3),
+        fp64_supported=True,
+    )
+    monkeypatch.setattr(gpu_mod, "rank_opencl_devices", lambda platforms=None: [igpu_candidate])
+    assert gpu_mod._probe_opencl_backend() is None
+
+
+@pytest.mark.parametrize("device", ["cpu", "opencl", "auto"])
+def test_gpu_edge_cases_empty_single_zero_atom_and_views(device: str) -> None:
+    root = Path(__file__).resolve().parents[1]
+    structure = load_structure(root / "examples/demo_cifs/synthetic_fcc_al.cif")
+    small = structure.structure_factor_structure or structure.small_structure
+    sg = structure.space_group_object
+    assert small is not None and sg is not None
+
+    # Empty HKL list
+    sf_empty, _ = compute_structure_factors_sq(small, sg, [], [], device=device)
+    assert sf_empty.shape == (0,)
+    assert sf_empty.dtype == np.float64
+
+    # Single HKL with non-contiguous, read-only, integer views
+    hkls_raw = np.array([[2, 0, 0], [1, 1, 1]], dtype=np.int32)[::-1][:1]
+    hkls_raw.setflags(write=False)
+    d_raw = np.array([small.cell.calculate_d((2, 0, 0)), small.cell.calculate_d((1, 1, 1))], dtype=np.float64)[::-1][:1]
+    d_raw.setflags(write=False)
+    sf_one, _ = compute_structure_factors_sq(small, sg, hkls_raw, d_raw, device=device)
+    sf_one_cpu, _ = compute_structure_factors_sq(small, sg, [(1, 1, 1)], [small.cell.calculate_d((1, 1, 1))], device="cpu")
+    np.testing.assert_allclose(sf_one, sf_one_cpu, rtol=1e-12, atol=1e-12)
+
+    # Zero-atom and zero-occupancy structures
+    empty_small = gemmi.SmallStructure()
+    empty_small.cell = gemmi.UnitCell(4.0, 4.0, 4.0, 90.0, 90.0, 90.0)
+    empty_small.spacegroup_hm = "P 1"
+    sf_zero_atom, _ = compute_structure_factors_sq(
+        empty_small, gemmi.find_spacegroup_by_name("P 1"), [(1, 0, 0)], [4.0], device=device
+    )
+    np.testing.assert_array_equal(sf_zero_atom, np.array([0.0]))
+
+    zero_occ = gemmi.SmallStructure()
+    zero_occ.cell = gemmi.UnitCell(4.0, 4.0, 4.0, 90.0, 90.0, 90.0)
+    zero_occ.spacegroup_hm = "P 1"
+    site = gemmi.SmallStructure.Site()
+    site.element = gemmi.Element("Al")
+    site.fract = gemmi.Fractional(0.0, 0.0, 0.0)
+    site.occ = 0.0
+    zero_occ.add_site(site)
+    sf_zero_occ, _ = compute_structure_factors_sq(
+        zero_occ, gemmi.find_spacegroup_by_name("P 1"), [(1, 0, 0)], [4.0], device=device
+    )
+    np.testing.assert_array_equal(sf_zero_occ, np.array([0.0]))
+
+    # Empty grid, 1-element grid, empty peaks, all-NaN peaks
+    prof_empty, _ = compute_powder_profile(np.array([]), [20.0], [10.0], 0.2, device=device)
+    assert prof_empty.shape == (0,)
+
+    prof_one, _ = compute_powder_profile(np.array([20.0]), [20.0], [10.0], 0.2, device=device)
+    np.testing.assert_allclose(prof_one, np.array([100.0]), rtol=1e-12)
+
+    prof_no_peaks, _ = compute_powder_profile(np.array([10.0, 20.0, 30.0]), [], [], 0.2, device=device)
+    np.testing.assert_array_equal(prof_no_peaks, np.zeros(3))
+
+    prof_nan_peaks, _ = compute_powder_profile(
+        np.array([10.0, 20.0, 30.0]), [np.nan, 20.0], [10.0, np.nan], 0.2, device=device
+    )
+    np.testing.assert_array_equal(prof_nan_peaks, np.zeros(3))
+
+    # Negative-stride, read-only, integer dtype grid/centers/weights
+    grid_int = np.array([40, 30, 20, 10], dtype=np.uint16)[::-1]
+    grid_int.setflags(write=False)
+    centers_view = np.array([35.0, 20.0], dtype=np.float64)[::-1]
+    centers_view.setflags(write=False)
+    weights_int = np.array([50, 100], dtype=np.int32)[::-1]
+    weights_int.setflags(write=False)
+    prof_view, _ = compute_powder_profile(grid_int, centers_view, weights_int, 1.5, device=device)
+    prof_view_cpu, _ = compute_powder_profile(grid_int, centers_view, weights_int, 1.5, device="cpu")
+    np.testing.assert_allclose(prof_view, prof_view_cpu, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device", ["cpu", "opencl", "auto"])
+def test_gpu_validation_errors_are_not_swallowed(device: str) -> None:
+    root = Path(__file__).resolve().parents[1]
+    structure = load_structure(root / "examples/demo_cifs/synthetic_fcc_al.cif")
+    small = structure.structure_factor_structure or structure.small_structure
+    sg = structure.space_group_object
+    assert small is not None and sg is not None
+
+    with pytest.raises(ValueError, match="must match"):
+        compute_structure_factors_sq(small, sg, [(1, 1, 1), (2, 0, 0)], [2.3], device=device)
+    with pytest.raises(ValueError, match="shape"):
+        compute_structure_factors_sq(small, sg, [1, 2], [2.3], device=device)
+    with pytest.raises(ValueError, match="finite positive"):
+        compute_structure_factors_sq(small, sg, [(1, 1, 1)], [0.0], device=device)
+
+    with pytest.raises(ValueError, match="fwhm_deg"):
+        compute_powder_profile(np.array([10.0, 20.0]), [15.0], [1.0], 0.0, device=device)
+    with pytest.raises(ValueError, match="profile_model"):
+        compute_powder_profile(np.array([10.0, 20.0]), [15.0], [1.0], 0.2, profile_model="voigt_bad", device=device)
+    with pytest.raises(ValueError, match="profile_eta"):
+        compute_powder_profile(np.array([10.0, 20.0]), [15.0], [1.0], 0.2, profile_eta=1.5, device=device)
+    with pytest.raises(ValueError, match="must match"):
+        compute_powder_profile(np.array([10.0, 20.0]), [15.0, 16.0], [1.0], 0.2, device=device)
+
+    with pytest.raises(ValueError, match="candidate_matrix"):
+        correlate_profile_matrix(np.array([1.0, 2.0, 3.0]), device=device)
+    with pytest.raises(ValueError, match="finite overlapping"):
+        correlate_profile_matrix(np.array([[np.nan, np.nan, np.nan]]), device=device)
+    with pytest.raises(ValueError, match="1D"):
+        correlate_profile_matrix(np.ones((2, 4)), np.ones((2, 2)), device=device)
+    with pytest.raises(ValueError, match="must match"):
+        correlate_profile_matrix(np.ones((2, 4)), np.ones(3), device=device)
+    with pytest.raises(ValueError, match="Unknown compute device"):
+        resolve_compute_backend("tpu")
+
+
+@pytest.mark.parametrize("device", ["cpu", "opencl", "auto"])
+def test_correlate_extreme_magnitudes_and_degenerate_rows(device: str) -> None:
+    base = np.array([0.0, 1.0, 3.0, 2.0, 0.5], dtype=np.float64)
+    mat = np.vstack([
+        np.zeros_like(base),
+        np.full_like(base, 5.0),
+        base * 1e160,
+        base * 1e-160,
+    ])
+    ref = base * 2.0
+    res = correlate_profile_matrix(mat, ref, device=device)
+    res_cpu = correlate_profile_matrix(mat, ref, device="cpu")
+
+    np.testing.assert_allclose(res["pairwise_cosine"], res_cpu["pairwise_cosine"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res["pairwise_pearson"], res_cpu["pairwise_pearson"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res["reference_pearson"], res_cpu["reference_pearson"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res["optimal_scale"], res_cpu["optimal_scale"], rtol=1e-12, atol=1e-12)
+    assert res["reference_pearson"][2] == pytest.approx(1.0, abs=1e-12)
+    assert res["reference_pearson"][3] == pytest.approx(1.0, abs=1e-12)
+    assert res["optimal_scale"][2] == pytest.approx(2e-160, rel=1e-12)
+    assert res["optimal_scale"][3] == pytest.approx(2e160, rel=1e-12)
+    assert res["profile_r_pct"][2] == pytest.approx(0.0, abs=1e-10)
+    assert res["profile_r_pct"][3] == pytest.approx(0.0, abs=1e-10)
+
+    # Constant / all-zero reference
+    zero_ref = correlate_profile_matrix(np.vstack([base, base * 2.0]), np.zeros_like(base), device=device)
+    assert np.all(np.isnan(zero_ref["nrmse"]))
+    assert np.all(np.isnan(zero_ref["profile_r_pct"]))
+    np.testing.assert_array_equal(zero_ref["optimal_scale"], np.zeros(2))
+
+
+@pytest.mark.parametrize("device", ["opencl", "auto"])
+def test_multithreaded_gpu_concurrency_thread_safety(device: str) -> None:
+    """Stress concurrent ThreadPoolExecutor calls against OpenCL/CUDA caches and queues."""
+    root = Path(__file__).resolve().parents[1]
+    structure = load_structure(root / "examples/inherited_cif2peaks/ti_nb_hcp_p63mmc.cif")
+    small = structure.structure_factor_structure or structure.small_structure
+    sg = structure.space_group_object
+    assert small is not None and sg is not None
+
+    hkls = [(1, 0, 0), (0, 0, 2), (1, 0, 1), (1, 0, 2), (1, 1, 0), (1, 0, 3), (2, 0, 0), (1, 1, 2)]
+    d_vals = [small.cell.calculate_d(h) for h in hkls]
+    grid = np.linspace(20.0, 90.0, 1401, dtype=np.float64)
+    centers = np.array([35.1, 38.4, 40.2, 53.0, 62.9, 70.6, 76.2], dtype=np.float64)
+    weights = np.array([30.0, 25.0, 100.0, 18.0, 20.0, 15.0, 16.0], dtype=np.float64)
+
+    expected_sf, _ = compute_structure_factors_sq(small, sg, hkls, d_vals, device="cpu")
+    expected_prof, _ = compute_powder_profile(grid, centers, weights, 0.22, device="cpu")
+    mat = np.vstack([expected_prof, np.roll(expected_prof, 15), 0.7 * expected_prof + 1.0])
+    expected_corr = correlate_profile_matrix(mat, expected_prof * 1.5, device="cpu")
+
+    def _worker(idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sf, _ = compute_structure_factors_sq(small, sg, hkls, d_vals, device=device)
+        prof, _ = compute_powder_profile(grid, centers, weights, 0.22, device=device)
+        corr = correlate_profile_matrix(mat, expected_prof * 1.5, device=device)
+        return sf, prof, corr["reference_pearson"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(24)))
+
+    for sf, prof, pear in results:
+        np.testing.assert_allclose(sf, expected_sf, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(prof, expected_prof, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(pear, expected_corr["reference_pearson"], rtol=1e-12, atol=1e-12)

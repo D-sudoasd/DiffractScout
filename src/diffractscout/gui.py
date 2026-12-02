@@ -1158,7 +1158,7 @@ if tk is not None:
                 "ready_mp_key" if not self.mp_key.get().strip() else
                 "ready_output" if not self.mp_output.get().strip() else "ready_configured",
             ]
-            for variable, button, key in zip(self._ready_vars, self._run_buttons, keys):
+            for variable, button, key in zip(self._ready_vars, self._run_buttons, keys, strict=True):
                 variable.set(self._t("ready_running" if self.running else key))
                 button.configure(state="normal" if key == "ready_configured" and not self.running
                                  else "disabled")

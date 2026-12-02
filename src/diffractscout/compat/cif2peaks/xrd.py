@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
+import threading
 
 import numpy as np
 from pymatgen.analysis.diffraction.xrd import XRDCalculator
@@ -21,24 +23,6 @@ R_HKL_MODEL_NOTE = (
     "1; no experimental absorption, preferred orientation, or Rietveld residual correction; "
     "not a Rietveld residual."
 )
-
-
-def _gaussian_profile(grid: np.ndarray, center: float, fwhm: float) -> np.ndarray:
-    sigma = max(fwhm, 1e-6) / (2.0 * np.sqrt(2.0 * np.log(2.0)))
-    return np.exp(-0.5 * ((grid - center) / sigma) ** 2)
-
-
-def _lorentzian_profile(grid: np.ndarray, center: float, fwhm: float) -> np.ndarray:
-    gamma = max(fwhm, 1e-6) / 2.0
-    return gamma**2 / ((grid - center) ** 2 + gamma**2)
-
-
-def _peak_profile(grid: np.ndarray, center: float, fwhm: float, model: str) -> np.ndarray:
-    if model == "gaussian":
-        return _gaussian_profile(grid, center, fwhm)
-    if model == "lorentzian":
-        return _lorentzian_profile(grid, center, fwhm)
-    return 0.5 * _gaussian_profile(grid, center, fwhm) + 0.5 * _lorentzian_profile(grid, center, fwhm)
 
 
 def _lorentz_polarization_factor(theta_rad: float) -> float:
@@ -91,8 +75,11 @@ def build_quality_report(result: XRDResult) -> dict[str, object]:
 
 
 class XRDService:
+    _MAX_CACHE_ENTRIES = 128
+
     def __init__(self) -> None:
-        self._result_cache: dict[tuple[object, ...], XRDResult] = {}
+        self._cache_lock = threading.RLock()
+        self._result_cache: OrderedDict[tuple[object, ...], XRDResult] = OrderedDict()
 
     @staticmethod
     def _build_result_cache_key(crystal: CrystalModel, request: XRDRequest) -> tuple[object, ...]:
@@ -154,9 +141,11 @@ class XRDService:
             show_sticks=request.show_sticks,
         )
         cache_key = self._build_result_cache_key(crystal, resolved_request)
-        cached = self._result_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        with self._cache_lock:
+            cached = self._result_cache.get(cache_key)
+            if cached is not None:
+                self._result_cache.move_to_end(cache_key)
+                return cached
 
         calculator = XRDCalculator(wavelength=wavelength, symprec=0.0)
         pattern = calculator.get_pattern(
@@ -357,5 +346,9 @@ class XRDService:
             "模型限制": ["不包含实验仪器函数拟合、物相检索或 Rietveld 精修。"],
             "可信度提示": result.quality_report["warnings"] or ["峰位几何用于标定较可靠；相对强度仅作理论参考。"],
         }
-        self._result_cache[cache_key] = result
+        with self._cache_lock:
+            self._result_cache[cache_key] = result
+            self._result_cache.move_to_end(cache_key)
+            while len(self._result_cache) > self._MAX_CACHE_ENTRIES:
+                self._result_cache.popitem(last=False)
         return result
