@@ -5,14 +5,28 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Sequence
 
 import gemmi
 import numpy as np
 
 from .elasticity import SUPPORTED_DIRECTIONAL_FRAMES, young_modulus_hkl_normal_GPa
+from .gpu import (
+    COMPUTE_DEVICES,
+    compute_powder_profile,
+    compute_structure_factors_sq,
+    correlate_profile_matrix,
+    normalize_device_request,
+)
 from .hkl import family_label_hkl, miller_bravais_i, uses_miller_bravais
-from .models import AnalysisSettings, ElasticTensor, PhaseAnalysis, ReflectionRecord, StructureRecord
+from .models import (
+    AnalysisSettings,
+    ElasticTensor,
+    PhaseAnalysis,
+    PhaseCorrelationRecord,
+    ReflectionRecord,
+    StructureRecord,
+)
 from .structure import structure_mass_metadata
 from .utils import package_versions, utc_now_iso
 
@@ -241,6 +255,12 @@ def validate_analysis_settings(settings: AnalysisSettings) -> None:
         )
     if not isinstance(settings.compute_profile, bool):
         raise ValueError("compute_profile must be a boolean.")
+    if not isinstance(settings.device, str) or settings.device not in COMPUTE_DEVICES:
+        raise ValueError(
+            f"Unknown compute device {settings.device!r}; "
+            f"choose one of: {', '.join(sorted(COMPUTE_DEVICES))}."
+        )
+    normalize_device_request(settings.device)
     if not settings.compute_profile and (settings.include_patterns or settings.include_figures):
         raise ValueError("Pattern and figure exports require compute_profile=True.")
     for name in ("d_min_A", "d_max_A"):
@@ -434,6 +454,9 @@ def _peak_profile(
     return _pseudo_voigt(grid, center, fwhm, settings.profile_eta)
 
 
+_DEFAULT_PEAK_PROFILE = _peak_profile
+
+
 def _rank_desc(values: list[float]) -> list[int]:
     ordered = sorted(
         enumerate(values),
@@ -558,11 +581,11 @@ def simulate_powder_pattern(
                 f"Gemmi generated {len(miller_array):,} reciprocal candidates, exceeding "
                 f"max_reflection_estimate={settings.max_reflection_estimate:,}."
             )
-    calculator = gemmi.StructureFactorCalculatorX(cell)
     scattering = structure.structure_factor_structure or structure.small_structure
     four_index = uses_miller_bravais(space_group)
     reflections: list[ReflectionRecord] = []
 
+    candidates: list[tuple[tuple[int, int, int], int, float, float, float, float]] = []
     for raw_hkl in miller_array:
         hkl = tuple(int(value) for value in raw_hkl)
         if hkl == (0, 0, 0) or operations.is_systematically_absent(hkl):
@@ -585,15 +608,27 @@ def simulate_powder_pattern(
         representative, multiplicity = canonical_hkl_family(space_group, hkl)
         if not exact_metric and hkl != representative:
             continue
-        structure_factor = calculator.calculate_sf_from_small_structure(scattering, hkl)
-        structure_factor_sq = float(abs(structure_factor) ** 2)
-        no_lp = float(multiplicity * structure_factor_sq)
         lp = _lp_factor(theta_rad)
         if lp is None:
             raise ValueError(
                 "Lorentz-polarization factor is singular for a reflection at "
                 "2theta=180 degrees; reduce two_theta_max_deg below 180."
             )
+        candidates.append((representative, multiplicity, d_spacing, theta_rad, two_theta, lp))
+
+    sf_sq_values, sf_backend = compute_structure_factors_sq(
+        scattering,
+        space_group,
+        [item[0] for item in candidates],
+        [item[2] for item in candidates],
+        device=settings.device,
+    )
+
+    for (representative, multiplicity, d_spacing, theta_rad, two_theta, lp), sf_sq_raw in zip(
+        candidates, sf_sq_values, strict=True
+    ):
+        structure_factor_sq = float(sf_sq_raw)
+        no_lp = float(multiplicity * structure_factor_sq)
         with_lp = float(no_lp * lp) if np.isfinite(lp) else float("nan")
         if not np.isfinite(with_lp):
             raise ValueError(
@@ -738,17 +773,31 @@ def simulate_powder_pattern(
             "explicit resource limits."
         )
     profile = np.zeros_like(grid)
+    profile_backend = sf_backend
     if grid.size:
-        for item in reflections:
-            if np.isfinite(item.intensity_with_lp):
-                profile += item.intensity_with_lp * _peak_profile(
-                    grid,
-                    item.two_theta_deg,
-                    settings.fwhm_deg,
-                    settings,
-                )
-        if float(np.max(profile)) > 0:
-            profile = profile / float(np.max(profile)) * 100.0
+        if _peak_profile is _DEFAULT_PEAK_PROFILE:
+            profile, profile_backend = compute_powder_profile(
+                grid,
+                [item.two_theta_deg for item in reflections],
+                [item.intensity_with_lp for item in reflections],
+                settings.fwhm_deg,
+                profile_model=settings.profile_model,
+                profile_eta=settings.profile_eta,
+                device=settings.device,
+                normalize_max=100.0,
+            )
+        else:
+            for item in reflections:
+                if np.isfinite(item.intensity_with_lp):
+                    profile += item.intensity_with_lp * _peak_profile(
+                        grid,
+                        item.two_theta_deg,
+                        settings.fwhm_deg,
+                        settings,
+                    )
+            if float(np.max(profile)) > 0:
+                profile = profile / float(np.max(profile)) * 100.0
+            profile_backend = "cpu"
 
     warnings = list(structure.warnings)
     if effective_window_empty:
@@ -816,6 +865,8 @@ def simulate_powder_pattern(
         "figure_preset": settings.figure_preset,
         "export_lab_views": settings.export_lab_views,
         "include_patterns": settings.include_patterns,
+        "compute_device_requested": settings.device,
+        "compute_backend": profile_backend if grid.size else sf_backend,
         "scientific_boundary": SCIENTIFIC_BOUNDARY,
         "software_versions": package_versions(),
     }
@@ -832,3 +883,100 @@ def simulate_powder_pattern(
         warnings=list(dict.fromkeys(warnings)),
         metadata=metadata,
     )
+
+
+CORRELATION_BOUNDARY = (
+    "Kinematic whole-profile correlation ranks theoretical candidate CIF patterns "
+    "for screening only; it does not establish phase presence/absence, quantitative "
+    "phase fractions, preferred orientation, or Rietveld fit acceptance."
+)
+
+
+def correlate_candidate_phases(
+    analyses: Sequence[PhaseAnalysis],
+    reference_two_theta_deg: Sequence[float] | np.ndarray | None = None,
+    reference_intensity: Sequence[float] | np.ndarray | None = None,
+    *,
+    device: str | None = "auto",
+) -> dict[str, Any]:
+    """Compute GPU-accelerated pairwise and optional reference correlation across candidate phases."""
+    if not analyses:
+        raise ValueError("At least one PhaseAnalysis is required for candidate phase correlation.")
+    for item in analyses:
+        if item.two_theta_grid.size < 2 or item.intensity_profile.size != item.two_theta_grid.size:
+            raise ValueError(
+                f"Phase {item.phase_name!r} has no continuous display profile; "
+                "run simulate_powder_pattern with compute_profile=True."
+            )
+
+    base_grid = np.asarray(analyses[0].two_theta_grid, dtype=np.float64)
+    aligned_rows: list[np.ndarray] = []
+    for item in analyses:
+        item_grid = np.asarray(item.two_theta_grid, dtype=np.float64)
+        item_prof = np.asarray(item.intensity_profile, dtype=np.float64)
+        if item_grid.shape == base_grid.shape and np.allclose(item_grid, base_grid, rtol=0.0, atol=1e-12):
+            aligned_rows.append(item_prof)
+        else:
+            aligned_rows.append(np.interp(base_grid, item_grid, item_prof, left=np.nan, right=np.nan))
+
+    ref_interp: np.ndarray | None = None
+    if reference_two_theta_deg is not None or reference_intensity is not None:
+        if reference_two_theta_deg is None or reference_intensity is None:
+            raise ValueError("Supply both reference_two_theta_deg and reference_intensity, or neither.")
+        rx = np.asarray(reference_two_theta_deg, dtype=np.float64).reshape(-1)
+        ry = np.asarray(reference_intensity, dtype=np.float64).reshape(-1)
+        if rx.shape != ry.shape or rx.size < 2:
+            raise ValueError("Reference pattern must contain matching 1D arrays with >= 2 samples.")
+        if np.count_nonzero(np.isfinite(rx) & np.isfinite(ry)) < 2:
+            raise ValueError("Reference pattern must contain at least 2 finite samples.")
+        if rx.shape == base_grid.shape and np.allclose(rx, base_grid, rtol=0.0, atol=1e-12):
+            ref_interp = ry.copy()
+        else:
+            valid_x = np.isfinite(rx)
+            order = np.argsort(rx[valid_x])
+            rx_s = rx[valid_x][order]
+            ry_s = ry[valid_x][order]
+            # Preserve NaN gaps in reference intensity rather than bridging across masked intervals.
+            ref_interp = np.interp(base_grid, rx_s, ry_s, left=np.nan, right=np.nan)
+
+    matrix = np.vstack(aligned_rows)
+    stats = correlate_profile_matrix(matrix, ref_interp, device=device)
+    rankings: list[PhaseCorrelationRecord] = []
+    if ref_interp is not None:
+        for idx, item in enumerate(analyses):
+            rankings.append(
+                PhaseCorrelationRecord(
+                    phase_name=item.phase_name,
+                    cif_path=item.structure.cif_path,
+                    cif_sha256=item.structure.cif_sha256,
+                    formula=item.structure.formula,
+                    space_group_symbol=item.structure.space_group_symbol,
+                    pearson_r=float(stats["reference_pearson"][idx]),
+                    cosine_similarity=float(stats["reference_cosine"][idx]),
+                    optimal_scale=float(stats["optimal_scale"][idx]),
+                    profile_r_pct=float(stats["profile_r_pct"][idx]),
+                    nrmse=float(stats["nrmse"][idx]),
+                    matched_grid_points=int(stats["matched_grid_points"]),
+                    compute_backend=str(stats["compute_backend"]),
+                    scientific_boundary=CORRELATION_BOUNDARY,
+                )
+            )
+        rankings.sort(
+            key=lambda rec: (
+                rec.pearson_r if math.isfinite(rec.pearson_r) else float("-inf"),
+                rec.cosine_similarity if math.isfinite(rec.cosine_similarity) else float("-inf"),
+            ),
+            reverse=True,
+        )
+
+    return {
+        "phase_names": [item.phase_name for item in analyses],
+        "cif_sha256": [item.structure.cif_sha256 for item in analyses],
+        "two_theta_grid_deg": base_grid,
+        "pairwise_pearson": stats["pairwise_pearson"],
+        "pairwise_cosine": stats["pairwise_cosine"],
+        "matched_grid_points": stats["matched_grid_points"],
+        "compute_backend": stats["compute_backend"],
+        "rankings": rankings,
+        "scientific_boundary": CORRELATION_BOUNDARY,
+    }

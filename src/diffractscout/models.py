@@ -12,6 +12,7 @@ XrayInputMode = Literal["source", "wavelength", "energy"]
 DiagnosticLevel = Literal["info", "warning", "error"]
 ProfileModel = Literal["pseudo_voigt", "gaussian", "lorentzian"]
 PatternAxis = Literal["two_theta", "d_spacing", "q", "g"]
+ComputeDevice = Literal["auto", "gpu", "cuda", "opencl", "cpu"]
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ class AnalysisSettings:
     include_patterns: bool = True
     # Keep the in-memory profile by default, even when its export is disabled.
     compute_profile: bool = True
+    # Default-on discrete GPU acceleration ("auto") with graceful CPU fallback.
+    device: ComputeDevice = "auto"
 
 
 @dataclass(frozen=True)
@@ -241,3 +244,20 @@ class PipelineResult:
     manifest_path: Path
     warnings: list[str] = field(default_factory=list)
     diagnostics: list[DiagnosticRecord] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PhaseCorrelationRecord:
+    phase_name: str
+    cif_path: Path
+    cif_sha256: str
+    formula: str
+    space_group_symbol: str
+    pearson_r: float
+    cosine_similarity: float
+    optimal_scale: float
+    profile_r_pct: float
+    nrmse: float
+    matched_grid_points: int
+    compute_backend: str
+    scientific_boundary: str
