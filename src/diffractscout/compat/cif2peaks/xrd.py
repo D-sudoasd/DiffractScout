@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from pymatgen.analysis.diffraction.xrd import XRDCalculator
 
+from ...gpu import compute_powder_profile
 from .constants import XRD_SOURCE_PRESETS, X_RAY_ENERGY_WAVELENGTH_KEV_A
 from .hkl import format_hkl, normalize_hkl
 from .models import CrystalModel, XRDPeakRecord, XRDRequest, XRDResult
@@ -264,10 +265,18 @@ class XRDService:
                     family_hkls=family_hkls,
                 )
             )
-            profile += float(intensity) * _peak_profile(grid, float(two_theta), resolved_request.fwhm_deg, resolved_request.profile_model)
 
-        if np.max(profile) > 0:
-            profile = profile / np.max(profile) * 100.0
+        if grid.size and peaks:
+            profile, _ = compute_powder_profile(
+                grid,
+                [peak.two_theta_deg for peak in peaks],
+                [peak.intensity for peak in peaks],
+                max(resolved_request.fwhm_deg, 1e-6),
+                profile_model=resolved_request.profile_model,
+                profile_eta=0.5,
+                device="auto",
+                normalize_max=100.0,
+            )
 
         if peaks:
             r_hkl_values = [peak.material_scattering_factor_R_hkl for peak in peaks]

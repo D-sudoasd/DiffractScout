@@ -210,6 +210,22 @@ def add_analysis_options(
         default="publication",
         help="Presentation-only figure style; this setting is not stored in analysis presets.",
     )
+    device_group = parser.add_mutually_exclusive_group()
+    _tracked_value(
+        device_group,
+        "--device",
+        choices=("auto", "gpu", "cuda", "opencl", "cpu"),
+        default="auto",
+        help="Compute device (default auto selects discrete GPU with CPU fallback); not stored in presets.",
+    )
+    device_group.add_argument(
+        "--no-gpu",
+        dest="no_gpu",
+        action=_TrackedConst,
+        const=True,
+        default=False,
+        help="Disable GPU acceleration and run float64 calculations on CPU.",
+    )
     _tracked_bool(
         parser,
         positive="--lab-views",
@@ -283,7 +299,12 @@ def _default_preset_values() -> dict[str, object]:
     }
 
 
-def _settings_from_values(values: dict[str, object], figure_preset: str) -> AnalysisSettings:
+def _settings_from_values(
+    values: dict[str, object],
+    figure_preset: str,
+    *,
+    device: str = "auto",
+) -> AnalysisSettings:
     mode = str(values["input_mode"])
     source = str(values["source_preset"])
     radiation = values["radiation_value"]
@@ -315,6 +336,7 @@ def _settings_from_values(values: dict[str, object], figure_preset: str) -> Anal
         figure_preset=figure_preset,
         export_lab_views=bool(values["export_lab_views"]),
         include_patterns=bool(values["include_patterns"]),
+        device=device,  # type: ignore[arg-type]
     )
     return settings
 
@@ -399,10 +421,11 @@ def resolve_cli_analysis(args: argparse.Namespace) -> ResolvedCliAnalysis:
             values[field] = convert(getattr(args, dest))
 
     figure_preset = getattr(args, "figure_preset", "publication")
+    device = "cpu" if getattr(args, "no_gpu", False) else str(getattr(args, "device", "auto"))
     if "source" not in explicit and "energy_keV" not in explicit and "wavelength_A" not in explicit:
         if values["input_mode"] == "source" and values["source_preset"] == "Custom" and values["radiation_value"] is None:
             raise ValueError("Custom source preset is missing its wavelength value.")
-    settings = _settings_from_values(values, figure_preset)
+    settings = _settings_from_values(values, figure_preset, device=device)
     return ResolvedCliAnalysis(
         settings=settings,
         include_excel=bool(values["include_excel"]),

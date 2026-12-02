@@ -1,7 +1,9 @@
 """DiffractScout public package interface."""
 
-from .models import AnalysisSettings, CandidateRecord, ParsedComposition
-from .pipeline import analyze_cifs, discover_candidates, run_pipeline
+from .diffraction import correlate_candidate_phases
+from .gpu import resolve_compute_backend
+from .models import AnalysisSettings, CandidateRecord, ParsedComposition, PhaseCorrelationRecord
+from .pipeline import analyze_cifs, discover_candidates, rank_candidate_cifs, run_pipeline
 from .phase_cif import adapt_cif, fetch_prototypes
 from .initial_cifs import PrepareCifsResult, prepare_cifs
 
@@ -9,8 +11,12 @@ __all__ = [
     "AnalysisSettings",
     "CandidateRecord",
     "ParsedComposition",
+    "PhaseCorrelationRecord",
     "analyze_cifs",
+    "correlate_candidate_phases",
     "discover_candidates",
+    "rank_candidate_cifs",
+    "resolve_compute_backend",
     "run_pipeline",
     "adapt_cif",
     "fetch_prototypes",

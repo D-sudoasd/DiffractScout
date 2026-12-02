@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import gemmi
+import numpy as np
+import pytest
+
+from diffractscout import (
+    AnalysisSettings,
+    correlate_candidate_phases,
+    rank_candidate_cifs,
+    resolve_compute_backend,
+)
+from diffractscout.cli import _analysis_settings, build_parser
+from diffractscout.diffraction import simulate_powder_pattern
+from diffractscout.gpu import (
+    compute_powder_profile,
+    compute_structure_factors_sq,
+    correlate_profile_matrix,
+    rank_opencl_devices,
+)
+from diffractscout.structure import load_structure
+
+
+@dataclass
+class _MockCLDevice:
+    name: str
+    vendor_id: int
+    host_unified_memory: bool
+    max_compute_units: int
+    global_mem_size: int
+    double_fp_config: int = 63
+    extensions: str = "cl_khr_fp64"
+    type: int = 4  # CL_DEVICE_TYPE_GPU
+
+
+@dataclass
+class _MockCLPlatform:
+    name: str
+    devices: list[_MockCLDevice]
+
+    def get_devices(self) -> list[_MockCLDevice]:
+        return self.devices
+
+
+def test_opencl_ranking_prefers_discrete_rtx_over_large_shared_ram_igpu() -> None:
+    """Verify gfx1036 (36 GiB shared RAM, 1 CU) never outranks RTX 5060 Ti (16 GiB GDDR7, 36 CU)."""
+    igpu = _MockCLDevice(
+        name="gfx1036",
+        vendor_id=0x1002,
+        host_unified_memory=True,
+        max_compute_units=1,
+        global_mem_size=int(36.03 * 1024**3),
+    )
+    rtx = _MockCLDevice(
+        name="NVIDIA GeForce RTX 5060 Ti",
+        vendor_id=0x10DE,
+        host_unified_memory=False,
+        max_compute_units=36,
+        global_mem_size=int(15.90 * 1024**3),
+    )
+    platforms = [
+        _MockCLPlatform("AMD Accelerated Parallel Processing", [igpu]),
+        _MockCLPlatform("NVIDIA CUDA", [rtx]),
+    ]
+    ranked = rank_opencl_devices(platforms)
+    assert len(ranked) == 2
+    assert ranked[0].device_name == "NVIDIA GeForce RTX 5060 Ti"
+    assert ranked[0].is_nvidia_discrete is True
+    assert ranked[1].device_name == "gfx1036"
+
+
+def test_default_auto_selects_gpu_when_available_and_supports_cpu_overrides(monkeypatch) -> None:
+    assert AnalysisSettings().device == "auto"
+
+    cpu_backend = resolve_compute_backend("cpu")
+    assert cpu_backend.kind == "cpu"
+
+    monkeypatch.setenv("SYNRAD_GPU", "0")
+    assert resolve_compute_backend("auto").kind == "cpu"
+    monkeypatch.delenv("SYNRAD_GPU")
+
+    monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", "cpu")
+    assert resolve_compute_backend("auto").kind == "cpu"
+    monkeypatch.delenv("DIFFRACTSCOUT_DEVICE")
+
+    parser = build_parser()
+    args_default = parser.parse_args(["analyze", "sample.cif", "-o", "out"])
+    assert _analysis_settings(args_default).device == "auto"
+
+    args_no_gpu = parser.parse_args(["analyze", "sample.cif", "-o", "out", "--no-gpu"])
+    assert _analysis_settings(args_no_gpu).device == "cpu"
+
+    args_opencl = parser.parse_args(["analyze", "sample.cif", "-o", "out", "--device", "opencl"])
+    assert _analysis_settings(args_opencl).device == "opencl"
+
+
+def test_graceful_cpu_fallback_when_gpu_probes_fail(monkeypatch) -> None:
+    import diffractscout.gpu as gpu_mod
+
+    monkeypatch.setattr(gpu_mod, "_probe_cuda_backend", lambda: None)
+    monkeypatch.setattr(gpu_mod, "_probe_opencl_backend", lambda: None)
+    resolved = resolve_compute_backend("auto")
+    assert resolved.kind == "cpu"
+
+
+@pytest.mark.parametrize(
+    "cif_relpath",
+    [
+        "examples/demo_cifs/synthetic_fcc_al.cif",
+        "examples/inherited_cif2peaks/ti_nb_hcp_p63mmc.cif",
+        "examples/inherited_cif2peaks/ti_nb_orthorhombic_cmcm_partial_occupancy.cif",
+    ],
+)
+def test_gpu_and_cpu_diffraction_numerical_equivalence(cif_relpath: str) -> None:
+    root = Path(__file__).resolve().parents[1]
+    structure = load_structure(root / cif_relpath)
+
+    cpu_res = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(
+            two_theta_min_deg=5.0,
+            two_theta_max_deg=120.0,
+            step_deg=0.01,
+            profile_model="pseudo_voigt",
+            profile_eta=0.45,
+            include_elasticity=False,
+            device="cpu",
+        ),
+    )
+    auto_res = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(
+            two_theta_min_deg=5.0,
+            two_theta_max_deg=120.0,
+            step_deg=0.01,
+            profile_model="pseudo_voigt",
+            profile_eta=0.45,
+            include_elasticity=False,
+            device="auto",
+        ),
+    )
+    opencl_res = simulate_powder_pattern(
+        structure,
+        AnalysisSettings(
+            two_theta_min_deg=5.0,
+            two_theta_max_deg=120.0,
+            step_deg=0.01,
+            profile_model="pseudo_voigt",
+            profile_eta=0.45,
+            include_elasticity=False,
+            device="opencl",
+        ),
+    )
+
+    assert len(cpu_res.reflections) == len(auto_res.reflections) == len(opencl_res.reflections)
+    for r_cpu, r_auto, r_cl in zip(
+        cpu_res.reflections, auto_res.reflections, opencl_res.reflections, strict=True
+    ):
+        assert r_cpu.hkl == r_auto.hkl == r_cl.hkl
+        assert r_auto.structure_factor_sq == pytest.approx(r_cpu.structure_factor_sq, rel=1e-12, abs=1e-12)
+        assert r_cl.structure_factor_sq == pytest.approx(r_cpu.structure_factor_sq, rel=1e-12, abs=1e-12)
+        assert r_auto.intensity_with_lp == pytest.approx(r_cpu.intensity_with_lp, rel=1e-12, abs=1e-12)
+        assert r_cl.intensity_with_lp == pytest.approx(r_cpu.intensity_with_lp, rel=1e-12, abs=1e-12)
+
+    np.testing.assert_allclose(auto_res.intensity_profile, cpu_res.intensity_profile, rtol=1e-12, atol=1e-11)
+    np.testing.assert_allclose(opencl_res.intensity_profile, cpu_res.intensity_profile, rtol=1e-12, atol=1e-11)
+
+
+def test_anisotropic_adp_structure_falls_back_to_exact_gemmi() -> None:
+    small = gemmi.SmallStructure()
+    small.cell = gemmi.UnitCell(5.0, 6.0, 7.0, 90.0, 100.0, 90.0)
+    small.spacegroup_hm = "P 21/c"
+    site = gemmi.SmallStructure.Site()
+    site.element = gemmi.Element("Fe")
+    site.fract = gemmi.Fractional(0.12, 0.34, 0.56)
+    site.occ = 1.0
+    site.aniso = gemmi.SMat33d(0.01, 0.02, 0.03, 0.001, 0.002, 0.003)
+    small.add_site(site)
+    small.change_occupancies_to_crystallographic()
+    sg = gemmi.find_spacegroup_by_name("P 21/c")
+
+    hkls = [(1, 1, 1), (2, 0, -2), (0, 2, 1)]
+    d_vals = [small.cell.calculate_d(h) for h in hkls]
+    sf_sq, backend = compute_structure_factors_sq(small, sg, hkls, d_vals, device="auto")
+    assert backend == "cpu-gemmi"
+
+    calc = gemmi.StructureFactorCalculatorX(small.cell)
+    expected = [abs(calc.calculate_sf_from_small_structure(small, h)) ** 2 for h in hkls]
+    np.testing.assert_allclose(sf_sq, expected, rtol=1e-13)
+
+
+@pytest.mark.parametrize("model", ["pseudo_voigt", "gaussian", "lorentzian"])
+def test_powder_profile_models_match_across_backends(model: str) -> None:
+    grid = np.linspace(10.0, 80.0, 3501, dtype=np.float64)
+    centers = np.array([18.4, 31.2, 44.7, 65.1], dtype=np.float64)
+    weights = np.array([120.0, 45.0, 210.0, 80.0], dtype=np.float64)
+
+    prof_cpu, _ = compute_powder_profile(
+        grid, centers, weights, 0.18, profile_model=model, profile_eta=0.35, device="cpu"
+    )
+    prof_auto, _ = compute_powder_profile(
+        grid, centers, weights, 0.18, profile_model=model, profile_eta=0.35, device="auto"
+    )
+    prof_cl, _ = compute_powder_profile(
+        grid, centers, weights, 0.18, profile_model=model, profile_eta=0.35, device="opencl"
+    )
+    np.testing.assert_allclose(prof_auto, prof_cpu, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(prof_cl, prof_cpu, rtol=1e-12, atol=1e-12)
+
+
+def test_multi_cif_candidate_correlation_and_nan_masking() -> None:
+    root = Path(__file__).resolve().parents[1]
+    cifs = [
+        root / "examples/inherited_cif2peaks/ti_beta_bcc_im3m.cif",
+        root / "examples/inherited_cif2peaks/ti_nb_hcp_p63mmc.cif",
+        root / "examples/inherited_cif2peaks/ti_nb_orthorhombic_cmcm_partial_occupancy.cif",
+    ]
+    beta_analysis = simulate_powder_pattern(
+        load_structure(cifs[0]),
+        AnalysisSettings(include_elasticity=False, device="cpu"),
+    )
+    ref_x = beta_analysis.two_theta_grid.copy()
+    ref_y = 2.5 * beta_analysis.intensity_profile.copy()
+    # Inject NaNs into reference intensity to verify finite-mask handling
+    ref_y[10:25] = np.nan
+
+    report_auto = rank_candidate_cifs(
+        cifs,
+        ref_x,
+        ref_y,
+        settings=AnalysisSettings(include_elasticity=False, device="auto"),
+    )
+    report_cpu = rank_candidate_cifs(
+        cifs,
+        ref_x,
+        ref_y,
+        settings=AnalysisSettings(include_elasticity=False, device="cpu"),
+    )
+    report_cl = correlate_candidate_phases(
+        report_cpu["analyses"],
+        ref_x,
+        ref_y,
+        device="opencl",
+    )
+
+    assert report_auto["rankings"][0].phase_name == "ti_beta_bcc_im3m"
+    assert report_auto["rankings"][0].pearson_r == pytest.approx(1.0, abs=1e-12)
+    assert report_auto["rankings"][0].optimal_scale == pytest.approx(2.5, rel=1e-12)
+    assert report_auto["matched_grid_points"] == beta_analysis.two_theta_grid.size - 15
+
+    np.testing.assert_allclose(
+        report_auto["pairwise_pearson"], report_cpu["pairwise_pearson"], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        report_cl["pairwise_pearson"], report_cpu["pairwise_pearson"], rtol=1e-12, atol=1e-12
+    )
+    corr_direct = correlate_profile_matrix(
+        np.vstack([a.intensity_profile for a in report_cpu["analyses"]]),
+        ref_y,
+        device="auto",
+    )
+    assert corr_direct["matched_grid_points"] == beta_analysis.two_theta_grid.size - 15

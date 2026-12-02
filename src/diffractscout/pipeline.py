@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+import numpy as np
+
 from .composition import parse_composition_text
-from .diffraction import simulate_powder_pattern, validate_analysis_settings
+from .diffraction import (
+    correlate_candidate_phases,
+    simulate_powder_pattern,
+    validate_analysis_settings,
+)
 from .elasticity import load_elastic_tensor_for_cif
 from .exporters import export_result_bundle
+from .gpu import default_cpu_workers
 from .models import (
     AnalysisSettings,
     DiagnosticRecord,
@@ -167,11 +175,30 @@ def _analyze_paths(
     paths_and_tensors: Iterable[tuple[Path, ElasticTensor | None]],
     settings: AnalysisSettings,
 ) -> tuple[list[PhaseAnalysis], list[DiagnosticRecord]]:
+    items = list(paths_and_tensors)
     analyses: list[PhaseAnalysis] = []
     diagnostics: list[DiagnosticRecord] = []
-    for path, tensor in paths_and_tensors:
+
+    def _safe_load(path: Path) -> tuple[Any, Exception | None]:
         try:
-            structure = load_structure(path)
+            return load_structure(path), None
+        except Exception as exc:
+            return None, exc
+
+    if len(items) >= 2:
+        workers = default_cpu_workers(len(items))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            loaded = list(pool.map(lambda pair: _safe_load(pair[0]), items))
+    else:
+        loaded = [_safe_load(path) for path, _ in items]
+
+    for (path, tensor), (structure, load_err) in zip(items, loaded, strict=True):
+        if load_err is not None:
+            diagnostics.append(
+                DiagnosticRecord("analysis", path.name, "error", str(load_err))
+            )
+            continue
+        try:
             analysis = simulate_powder_pattern(
                 structure,
                 settings,
@@ -335,6 +362,37 @@ def analyze_cifs(
         warnings=_diagnostic_warnings(diagnostics),
         diagnostics=diagnostics,
     )
+
+
+def rank_candidate_cifs(
+    inputs: Sequence[str | Path],
+    reference_two_theta_deg: Sequence[float] | np.ndarray | None = None,
+    reference_intensity: Sequence[float] | np.ndarray | None = None,
+    *,
+    settings: AnalysisSettings | None = None,
+    recursive: bool = True,
+) -> dict[str, Any]:
+    """Simulate multiple local CIF candidates and compute GPU-accelerated phase correlation."""
+    effective_settings = settings or AnalysisSettings(include_elasticity=False)
+    if not effective_settings.compute_profile:
+        effective_settings = replace(effective_settings, compute_profile=True)
+    validate_analysis_settings(effective_settings)
+    paths = collect_cif_paths(inputs, recursive=recursive)
+    if not paths:
+        raise FileNotFoundError("No CIF files were found in the supplied inputs.")
+    analyses, diagnostics = _analyze_paths([(path, None) for path in paths], effective_settings)
+    if not analyses:
+        messages = "; ".join(item.message for item in diagnostics) or "no valid CIF structures"
+        raise ValueError(f"Could not simulate any candidate CIFs: {messages}")
+    report = correlate_candidate_phases(
+        analyses,
+        reference_two_theta_deg=reference_two_theta_deg,
+        reference_intensity=reference_intensity,
+        device=effective_settings.device,
+    )
+    report["analyses"] = analyses
+    report["diagnostics"] = diagnostics
+    return report
 
 
 def discover_candidates(
