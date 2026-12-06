@@ -12,7 +12,7 @@ XrayInputMode = Literal["source", "wavelength", "energy"]
 DiagnosticLevel = Literal["info", "warning", "error"]
 ProfileModel = Literal["pseudo_voigt", "gaussian", "lorentzian"]
 PatternAxis = Literal["two_theta", "d_spacing", "q", "g"]
-ComputeDevice = Literal["auto", "gpu", "cuda", "opencl", "cpu"]
+ComputeDevice = Literal["auto", "gpu", "cuda", "cupy", "opencl", "cpu"]
 
 
 @dataclass(frozen=True)

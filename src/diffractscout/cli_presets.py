@@ -214,7 +214,7 @@ def add_analysis_options(
     _tracked_value(
         device_group,
         "--device",
-        choices=("auto", "gpu", "cuda", "opencl", "cpu"),
+        choices=("auto", "gpu", "cuda", "cupy", "opencl", "cpu"),
         default="auto",
         help="Compute device (default auto selects discrete GPU with CPU fallback); not stored in presets.",
     )

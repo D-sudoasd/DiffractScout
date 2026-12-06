@@ -19,14 +19,15 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import os
+import sys
 import threading
 from typing import Any, Literal, Sequence
 
 import gemmi
 import numpy as np
 
-ComputeDevice = Literal["auto", "gpu", "cuda", "opencl", "cpu"]
-COMPUTE_DEVICES = frozenset({"auto", "gpu", "cuda", "opencl", "cpu"})
+ComputeDevice = Literal["auto", "gpu", "cuda", "cupy", "opencl", "cpu"]
+COMPUTE_DEVICES = frozenset({"auto", "gpu", "cuda", "cupy", "opencl", "cpu"})
 _PROFILE_MODELS = frozenset({"pseudo_voigt", "gaussian", "lorentzian"})
 NVIDIA_VENDOR_ID = 0x10DE
 _DEFAULT_MAX_VRAM_WORKSPACE_BYTES = 4 * 1024**3  # Cap single scratch buffer at 4 GiB
@@ -202,10 +203,14 @@ def default_cpu_workers(task_count: int | None = None, *, cap: int = 16) -> int:
 
 def normalize_device_request(device: str | None = None) -> ComputeDevice:
     """Resolve caller device preference and environment overrides."""
+    if device is not None and not isinstance(device, str):
+        raise TypeError(f"device must be a string or None; got {type(device).__name__}.")
     raw = (device or "auto").strip().lower()
     if raw not in COMPUTE_DEVICES:
         choices = ", ".join(sorted(COMPUTE_DEVICES))
         raise ValueError(f"Unknown compute device {device!r}; choose one of: {choices}.")
+    if raw == "cupy":
+        return "cuda"
     if raw != "auto":
         return raw  # type: ignore[return-value]
 
@@ -216,12 +221,36 @@ def normalize_device_request(device: str | None = None) -> ComputeDevice:
             raise ValueError(
                 f"Invalid DIFFRACTSCOUT_DEVICE={env_dev!r}; choose one of: {choices}."
             )
-        return env_dev  # type: ignore[return-value]
+        if env_dev == "cupy":
+            return "cuda"
+        if env_dev != "auto":
+            return env_dev  # type: ignore[return-value]
 
     synrad_gpu = os.environ.get("SYNRAD_GPU", "").strip().lower()
     if synrad_gpu in {"0", "false", "no", "off", "cpu"}:
         return "cpu"
     return "auto"
+
+
+def _is_explicit_gpu_request(requested: ComputeDevice) -> bool:
+    return requested in {"cuda", "opencl", "gpu"}
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    cp = sys.modules.get("cupy")
+    if cp is not None:
+        oom_cls = getattr(getattr(getattr(cp, "cuda", None), "memory", None), "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    cl = sys.modules.get("pyopencl")
+    if cl is not None:
+        cl_mem_err = getattr(cl, "MemoryError", None)
+        if cl_mem_err is not None and isinstance(exc, cl_mem_err):
+            return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "mem_object_allocation_failure" in msg
 
 
 def rank_opencl_devices(platforms: Sequence[Any] | None = None) -> list[OpenCLDeviceCandidate]:
@@ -279,9 +308,7 @@ def _probe_cuda_backend() -> ComputeBackend | None:
         count = int(cp.cuda.runtime.getDeviceCount())
         if count < 1:
             return None
-        best_idx = 0
-        best_key = (-1, -1, -1)
-        best_props: dict[str, Any] = {}
+        ranked: list[tuple[tuple[int, int, int], int, dict[str, Any]]] = []
         for idx in range(count):
             props = cp.cuda.runtime.getDeviceProperties(idx)
             raw_name = props.get("name", b"CUDA GPU")
@@ -291,25 +318,28 @@ def _probe_cuda_backend() -> ComputeBackend | None:
             total_mem = int(props.get("totalGlobalMem", 0))
             is_rtx = int(("NVIDIA" in name.upper() or "RTX" in name.upper()) and not integrated)
             key = (is_rtx, 0 if integrated else 1, sms * 10**12 + total_mem)
-            if key > best_key:
-                best_key = key
-                best_idx = idx
-                best_props = props
-        with cp.cuda.Device(best_idx):
-            free_mem, total_mem = cp.cuda.runtime.memGetInfo()
-            probe = cp.asarray([1.0, 2.0], dtype=cp.float64)
-            if not np.isfinite(float((probe * 2.0).sum().get())):
-                return None
-        raw_name = best_props.get("name", b"CUDA GPU")
-        dev_name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
-        return ComputeBackend(
-            kind="cuda",
-            device_name=dev_name,
-            free_mem_bytes=int(free_mem),
-            total_mem_bytes=int(total_mem),
-            compute_units=int(best_props.get("multiProcessorCount", 0)),
-            device_index=best_idx,
-        )
+            ranked.append((key, idx, props))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        for _key, dev_idx, props in ranked:
+            try:
+                with cp.cuda.Device(dev_idx):
+                    free_mem, total_mem = cp.cuda.runtime.memGetInfo()
+                    probe = cp.asarray([1.0, 2.0], dtype=cp.float64)
+                    if not np.isfinite(float((probe * 2.0).sum().get())):
+                        continue
+            except Exception:
+                continue
+            raw_name = props.get("name", b"CUDA GPU")
+            dev_name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+            return ComputeBackend(
+                kind="cuda",
+                device_name=dev_name,
+                free_mem_bytes=int(free_mem),
+                total_mem_bytes=int(total_mem),
+                compute_units=int(props.get("multiProcessorCount", 0)),
+                device_index=dev_idx,
+            )
+        return None
     except Exception:
         return None
 
@@ -345,20 +375,22 @@ def _probe_opencl_backend() -> ComputeBackend | None:
         candidates = [
             c for c in rank_opencl_devices() if c.fp64_supported and not c.host_unified_memory
         ]
-        if not candidates:
-            return None
-        best = candidates[0]
-        _get_opencl_runtime(best.platform_index, best.device_index)
-        mem = max(best.global_mem_size, 256 * 1024**2)
-        return ComputeBackend(
-            kind="opencl",
-            device_name=best.device_name,
-            free_mem_bytes=int(mem * 0.7),
-            total_mem_bytes=int(mem),
-            compute_units=best.max_compute_units,
-            platform_index=best.platform_index,
-            device_index=best.device_index,
-        )
+        for best in candidates:
+            try:
+                _get_opencl_runtime(best.platform_index, best.device_index)
+            except Exception:
+                continue
+            mem = max(best.global_mem_size, 256 * 1024**2)
+            return ComputeBackend(
+                kind="opencl",
+                device_name=best.device_name,
+                free_mem_bytes=int(mem * 0.7),
+                total_mem_bytes=int(mem),
+                compute_units=best.max_compute_units,
+                platform_index=best.platform_index,
+                device_index=best.device_index,
+            )
+        return None
     except Exception:
         return None
 
@@ -390,6 +422,14 @@ def resolve_compute_backend(device: str | None = "auto") -> ComputeBackend:
         opencl_backend = _probe_opencl_backend()
         if opencl_backend is not None:
             return opencl_backend
+        if requested == "opencl":
+            return ComputeBackend(
+                kind="cpu",
+                device_name="CPU (NumPy float64; OpenCL unavailable)",
+                free_mem_bytes=0,
+                total_mem_bytes=0,
+                compute_units=os.cpu_count() or 1,
+            )
     return ComputeBackend(
         kind="cpu",
         device_name="CPU (NumPy float64)",
@@ -566,7 +606,8 @@ def compute_structure_factors_sq(
     """Evaluate kinematic X-ray ``|F_hkl|^2`` in ``float64`` on GPU (default) or CPU."""
     hkl_arr, d_arr = _validate_sf_inputs(hkls, d_spacings)
     n_hkl = hkl_arr.shape[0]
-    backend = resolve_compute_backend(device)
+    requested = normalize_device_request(device)
+    backend = resolve_compute_backend(requested)
     if n_hkl == 0:
         return np.empty(0, dtype=np.float64), backend.kind
 
@@ -624,8 +665,16 @@ def compute_structure_factors_sq(
                 return out, "cuda"
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_explicit_gpu_request(requested) and not _is_oom_error(exc):
+                if requested == "gpu":
+                    opencl_fallback = _probe_opencl_backend()
+                    if opencl_fallback is not None:
+                        backend = opencl_fallback
+                    else:
+                        raise
+                else:
+                    raise
 
     if backend.kind == "opencl":
         try:
@@ -679,8 +728,9 @@ def compute_structure_factors_sq(
             return out, "opencl"
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_explicit_gpu_request(requested) and not _is_oom_error(exc):
+                raise
 
     return _sf_sq_cpu_numpy(hkl_arr, d_arr, species_defs, xyz_3_m, w_m_s), "cpu"
 
@@ -757,7 +807,8 @@ def compute_powder_profile(
             f"centers length ({c_raw.shape[0]}) must match weights length ({w_raw.shape[0]})."
         )
 
-    backend = resolve_compute_backend(device)
+    requested = normalize_device_request(device)
+    backend = resolve_compute_backend(requested)
     if grid_arr.size == 0:
         return np.empty(0, dtype=np.float64), backend.kind
 
@@ -817,7 +868,17 @@ def compute_powder_profile(
                 used_backend = "cuda"
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _is_explicit_gpu_request(requested) and not _is_oom_error(exc):
+                if requested == "gpu":
+                    opencl_fallback = _probe_opencl_backend()
+                    if opencl_fallback is not None:
+                        backend = opencl_fallback
+                        profile = None
+                    else:
+                        raise
+                else:
+                    raise
             profile = None
 
     if profile is None and backend.kind == "opencl":
@@ -858,7 +919,9 @@ def compute_powder_profile(
             used_backend = "opencl"
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
+        except Exception as exc:
+            if _is_explicit_gpu_request(requested) and not _is_oom_error(exc):
+                raise
             profile = None
 
     if profile is None:
@@ -966,7 +1029,8 @@ def correlate_profile_matrix(
         raise ValueError("At least 2 finite overlapping grid points are required for phase correlation.")
 
     clean_mat = np.ascontiguousarray(mat[:, finite_mask], dtype=np.float64)
-    backend = resolve_compute_backend(device)
+    requested = normalize_device_request(device)
+    backend = resolve_compute_backend(requested)
 
     if backend.kind == "cuda":
         try:
@@ -1043,8 +1107,20 @@ def correlate_profile_matrix(
                 return result
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_oom_error(exc):
+                cp_mod = sys.modules.get("cupy")
+                if cp_mod is not None:
+                    cp_mod.get_default_memory_pool().free_all_blocks()
+            elif _is_explicit_gpu_request(requested):
+                if requested == "gpu":
+                    opencl_fallback = _probe_opencl_backend()
+                    if opencl_fallback is not None:
+                        backend = opencl_fallback
+                    else:
+                        raise
+                else:
+                    raise
 
     unit_m_np, m_norms_np = _unit_rows_numpy(clean_mat)
     centered_np = clean_mat - np.mean(clean_mat, axis=1, keepdims=True)
@@ -1109,8 +1185,9 @@ def correlate_profile_matrix(
             return res_cl
         except _DOMAIN_VALIDATION_ERRORS:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_explicit_gpu_request(requested) and not _is_oom_error(exc):
+                raise
 
     cosine_np = np.clip(unit_m_np @ unit_m_np.T, -1.0, 1.0)
     pearson_np = np.clip(unit_c_np @ unit_c_np.T, -1.0, 1.0)

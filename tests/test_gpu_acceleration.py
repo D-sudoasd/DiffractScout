@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import csv
 from dataclasses import dataclass
 from pathlib import Path
+import sys
+import types
 
 import gemmi
 import numpy as np
@@ -456,3 +459,196 @@ def test_multithreaded_gpu_concurrency_thread_safety(device: str) -> None:
         np.testing.assert_allclose(sf, expected_sf, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(prof, expected_prof, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(pear, expected_corr["reference_pearson"], rtol=1e-12, atol=1e-12)
+
+
+def test_device_precedence_and_cupy_alias(monkeypatch) -> None:
+    import diffractscout.gpu as gpu_mod
+
+    monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
+    monkeypatch.delenv("SYNRAD_GPU", raising=False)
+
+    assert gpu_mod.normalize_device_request("cupy") == "cuda"
+    assert gpu_mod.normalize_device_request("  CuPy  ") == "cuda"
+
+    monkeypatch.setenv("SYNRAD_GPU", "0")
+    assert gpu_mod.normalize_device_request("auto") == "cpu"
+    monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", "auto")
+    assert gpu_mod.normalize_device_request("auto") == "cpu"
+
+    # Explicit DIFFRACTSCOUT_DEVICE overrides SYNRAD_GPU=0
+    monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", "cupy")
+    assert gpu_mod.normalize_device_request("auto") == "cuda"
+    monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", "opencl")
+    assert gpu_mod.normalize_device_request("auto") == "opencl"
+
+    # Explicit caller device overrides env vars
+    assert gpu_mod.normalize_device_request("cpu") == "cpu"
+    assert gpu_mod.normalize_device_request("cuda") == "cuda"
+
+    with pytest.raises(TypeError, match="device must be a string or None"):
+        gpu_mod.normalize_device_request(123)  # type: ignore[arg-type]
+
+
+def test_explicit_device_propagates_non_oom_errors_while_auto_falls_back(monkeypatch) -> None:
+    import diffractscout.gpu as gpu_mod
+
+    root = Path(__file__).resolve().parents[1]
+    structure = load_structure(root / "examples/demo_cifs/synthetic_fcc_al.cif")
+    small = structure.structure_factor_structure or structure.small_structure
+    sg = structure.space_group_object
+    assert small is not None and sg is not None
+
+    hkls = [(1, 1, 1), (2, 0, 0)]
+    d_vals = [small.cell.calculate_d(h) for h in hkls]
+    grid = np.linspace(20.0, 60.0, 201, dtype=np.float64)
+    centers = np.array([38.5, 44.7], dtype=np.float64)
+    weights = np.array([100.0, 50.0], dtype=np.float64)
+    mat = np.array([[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0]], dtype=np.float64)
+
+    expected_sf, _ = compute_structure_factors_sq(small, sg, hkls, d_vals, device="cpu")
+    expected_prof, _ = compute_powder_profile(grid, centers, weights, 0.2, device="cpu")
+    expected_corr = correlate_profile_matrix(mat, np.array([1.0, 2.0, 3.0, 4.0]), device="cpu")
+
+    # 1. Mock OpenCL path failing with a non-OOM RuntimeError
+    fake_cl_backend = gpu_mod.ComputeBackend(
+        kind="opencl",
+        device_name="Mock OpenCL",
+        free_mem_bytes=1024**3,
+        total_mem_bytes=1024**3,
+        compute_units=36,
+        platform_index=0,
+        device_index=0,
+    )
+    monkeypatch.setattr(gpu_mod, "_probe_cuda_backend", lambda: None)
+    monkeypatch.setattr(gpu_mod, "_probe_opencl_backend", lambda: fake_cl_backend)
+
+    def _boom_opencl(*_args, **_kwargs):
+        raise RuntimeError("opencl kernel runtime failure")
+
+    monkeypatch.setattr(gpu_mod, "_get_opencl_runtime", _boom_opencl)
+    monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
+    monkeypatch.delenv("SYNRAD_GPU", raising=False)
+
+    # "auto" preserves safe fallback to CPU
+    sf_auto, sf_b = compute_structure_factors_sq(small, sg, hkls, d_vals, device="auto")
+    prof_auto, prof_b = compute_powder_profile(grid, centers, weights, 0.2, device="auto")
+    corr_auto = correlate_profile_matrix(mat, np.array([1.0, 2.0, 3.0, 4.0]), device="auto")
+    assert sf_b == "cpu" and prof_b == "cpu" and corr_auto["compute_backend"] == "cpu"
+    np.testing.assert_allclose(sf_auto, expected_sf, rtol=1e-12)
+    np.testing.assert_allclose(prof_auto, expected_prof, rtol=1e-12)
+    np.testing.assert_allclose(corr_auto["pairwise_pearson"], expected_corr["pairwise_pearson"], rtol=1e-12)
+
+    # Explicit device="opencl" and DIFFRACTSCOUT_DEVICE="opencl" propagate non-OOM runtime error
+    for use_env in (False, True):
+        if use_env:
+            monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", "opencl")
+            req_dev = "auto"
+        else:
+            monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
+            req_dev = "opencl"
+        with pytest.raises(RuntimeError, match="opencl kernel runtime failure"):
+            compute_structure_factors_sq(small, sg, hkls, d_vals, device=req_dev)
+        with pytest.raises(RuntimeError, match="opencl kernel runtime failure"):
+            compute_powder_profile(grid, centers, weights, 0.2, device=req_dev)
+        with pytest.raises(RuntimeError, match="opencl kernel runtime failure"):
+            correlate_profile_matrix(mat, np.array([1.0, 2.0, 3.0, 4.0]), device=req_dev)
+
+    # 2. Mock CUDA/CuPy path failing with a non-OOM RuntimeError without loading real cupy DLLs
+    monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
+    fake_cuda_backend = gpu_mod.ComputeBackend(
+        kind="cuda",
+        device_name="Mock CUDA",
+        free_mem_bytes=1024**3,
+        total_mem_bytes=1024**3,
+        compute_units=36,
+        device_index=0,
+    )
+    monkeypatch.setattr(gpu_mod, "_probe_cuda_backend", lambda: fake_cuda_backend)
+    monkeypatch.setattr(gpu_mod, "_probe_opencl_backend", lambda: None)
+
+    class _FakeOOM(Exception):
+        pass
+
+    class _FakeDevCtx:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def __enter__(self) -> "_FakeDevCtx":
+            raise RuntimeError("cuda kernel launch failure")
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_cupy = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            Device=_FakeDevCtx,
+            memory=types.SimpleNamespace(OutOfMemoryError=_FakeOOM),
+            runtime=types.SimpleNamespace(memGetInfo=lambda: (1024**3, 1024**3)),
+        ),
+        get_default_memory_pool=lambda: types.SimpleNamespace(free_all_blocks=lambda: None),
+    )
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+
+    # "auto" falls back cleanly to CPU
+    sf_auto2, sf_b2 = compute_structure_factors_sq(small, sg, hkls, d_vals, device="auto")
+    assert sf_b2 == "cpu"
+    np.testing.assert_allclose(sf_auto2, expected_sf, rtol=1e-12)
+
+    # Explicit "cuda", "cupy", and DIFFRACTSCOUT_DEVICE="cupy" propagate non-OOM runtime error
+    for req_dev, env_val in (("cuda", None), ("cupy", None), ("auto", "cupy")):
+        if env_val is not None:
+            monkeypatch.setenv("DIFFRACTSCOUT_DEVICE", env_val)
+        else:
+            monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
+        with pytest.raises(RuntimeError, match="cuda kernel launch failure"):
+            compute_structure_factors_sq(small, sg, hkls, d_vals, device=req_dev)
+        with pytest.raises(RuntimeError, match="cuda kernel launch failure"):
+            compute_powder_profile(grid, centers, weights, 0.2, device=req_dev)
+        with pytest.raises(RuntimeError, match="cuda kernel launch failure"):
+            correlate_profile_matrix(mat, np.array([1.0, 2.0, 3.0, 4.0]), device=req_dev)
+
+    # OOM on explicit device still falls back safely rather than crashing
+    assert gpu_mod._is_oom_error(_FakeOOM("out of memory")) is True
+    assert gpu_mod._is_oom_error(MemoryError()) is True
+    assert gpu_mod._is_oom_error(RuntimeError("generic bug")) is False
+
+
+def test_is_oom_error_does_not_import_cupy_when_unloaded(monkeypatch) -> None:
+    import diffractscout.gpu as gpu_mod
+
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    monkeypatch.delitem(sys.modules, "pyopencl", raising=False)
+    assert gpu_mod._is_oom_error(RuntimeError("some failure")) is False
+    assert "cupy" not in sys.modules
+    assert "pyopencl" not in sys.modules
+
+
+def test_peaktrace_cif_reference_contract_preserved(tmp_path: Path) -> None:
+    from diffractscout import analyze_cifs
+    from diffractscout.validation import verify_bundle
+
+    assert "compute_profile" in AnalysisSettings.__dataclass_fields__
+    root = Path(__file__).resolve().parents[1]
+    cif = root / "examples/inherited_cif2peaks/ti_beta_bcc_im3m.cif"
+    out_dir = tmp_path / "peaktrace_ref"
+    settings = AnalysisSettings(
+        input_mode="wavelength",
+        wavelength_A=1.5406,
+        include_elasticity=False,
+        include_patterns=False,
+        include_figures=False,
+        export_lab_views=False,
+        two_theta_min_deg=10.0,
+        two_theta_max_deg=100.0,
+        compute_profile=False,
+        device="cpu",
+    )
+    result = analyze_cifs([cif], out_dir, settings=settings, include_excel=False)
+    assert result.manifest_path.is_file()
+    assert verify_bundle(out_dir)["ok"] is True
+    with (out_dir / "peak_reference.csv").open("r", encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows
+    for col in ("hkl", "family_label", "cif_sha256", "material_scattering_factor_R_hkl_no_lp"):
+        assert col in rows[0]
+    assert float(rows[0]["material_scattering_factor_R_hkl_no_lp"]) > 0.0
