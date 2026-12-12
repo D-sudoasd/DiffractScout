@@ -525,6 +525,8 @@ def test_explicit_device_propagates_non_oom_errors_while_auto_falls_back(monkeyp
     def _boom_opencl(*_args, **_kwargs):
         raise RuntimeError("opencl kernel runtime failure")
 
+    # The injected runtime fails before any OpenCL buffer is allocated.
+    monkeypatch.setitem(sys.modules, "pyopencl", types.ModuleType("pyopencl"))
     monkeypatch.setattr(gpu_mod, "_get_opencl_runtime", _boom_opencl)
     monkeypatch.delenv("DIFFRACTSCOUT_DEVICE", raising=False)
     monkeypatch.delenv("SYNRAD_GPU", raising=False)
