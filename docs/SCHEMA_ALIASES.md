@@ -7,6 +7,12 @@ CIF2Peaks-compatible fields remain in exports where noted for interoperability.
 Machine-readable peak columns are defined by `PEAK_HEADERS` in
 `src/diffractscout/exporters.py`. Pattern columns are `PATTERN_HEADERS`.
 
+In the inherited CIF2Peaks workbook, the first ten columns of `Combined Peaks` and
+the individual phase sheets retain the original order. Columns I and J hold
+`multiplicity` and `warnings`. Read the extended intensity and structure-factor
+columns by header. This order applies only to the workbook written by
+`diffractscout.compat.cif2peaks`.
+
 ## Intensity channels (critical)
 
 | CIF2Peaks name | DiffractScout canonical name | Definition |

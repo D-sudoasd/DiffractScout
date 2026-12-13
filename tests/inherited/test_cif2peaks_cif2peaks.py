@@ -493,7 +493,19 @@ def test_r_hkl_columns_export_to_csv_json_excel_and_keep_pattern_scale(tmp_path:
 
     workbook_output = tmp_path / "r_hkl.xlsx"
     export_cif2peaks_workbook(payload, workbook_output)
-    combined_headers = _worksheet_rows_by_name(workbook_output, "Combined Peaks")[0]
+    combined = _worksheet_rows_by_name(workbook_output, "Combined Peaks")
+    combined_headers = combined[0]
+    assert combined_headers[:10] == [
+        "phase_name", "cif_name", "formula", "space_group", "hkl", "d_A",
+        "two_theta_current_deg", "relative_intensity", "multiplicity", "warnings",
+    ]
+    assert len(combined_headers) == len(set(combined_headers))
+    assert int(combined[1][8]) == json_row["multiplicity"]
+    assert combined[1][9] == json_row["warnings"]
+    for key in ("material_scattering_factor_R_hkl", "material_scattering_factor_R_hkl_no_lp"):
+        assert float(combined[1][combined_headers.index(key)]) == pytest.approx(
+            json_row[key], rel=1e-10, abs=0
+        )
     beginner_headers = _worksheet_rows_by_name(workbook_output, "推荐峰表")[0]
     summary_rows = _worksheet_rows_by_name(workbook_output, "Summary")
     guide_text = "\n".join("|".join(row) for row in _worksheet_rows_by_name(workbook_output, "使用说明"))
