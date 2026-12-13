@@ -6,6 +6,7 @@ import math
 import re
 import warnings as warning_control
 from collections import defaultdict
+from itertools import product
 from pathlib import Path
 from typing import Iterable
 
@@ -188,10 +189,59 @@ def _dataset_value(dataset: object, name: str) -> object:
     return getattr(dataset, name, None)
 
 
+_Position = tuple[float, float, float]
+_SiteGroup = tuple[_Position, list[gemmi.SmallStructure.Site]]
+_POSITION_TOL = 1e-4
+_OCCUPANCY_TOL = 1e-5
+# A power-of-two bin wider than the fractional tolerance needs only adjacent bins.
+_BINS = 8192
+
+
+def _group_expanded_sites(sites: list[gemmi.SmallStructure.Site]) -> list[_SiteGroup]:
+    """Group periodic positions for diagnostics only, retaining the first matching site."""
+    groups: list[_SiteGroup] = []
+    bins: dict[tuple[int, ...], list[int]] = defaultdict(list)
+    for site in sites:
+        coords = (site.fract.x % 1.0, site.fract.y % 1.0, site.fract.z % 1.0)
+        key = tuple(int(c * _BINS) % _BINS for c in coords)
+        neighbours = [((i - 1) % _BINS, i, (i + 1) % _BINS) for i in key]
+        # Preserve input order even if two distinct groups are both within tolerance.
+        candidates = sorted(i for cell in product(*neighbours) for i in bins.get(cell, ()))
+        for idx in candidates:
+            existing, members = groups[idx]
+            if all(
+                min(abs(c - e), 1.0 - abs(c - e)) < _POSITION_TOL
+                for c, e in zip(coords, existing, strict=True)
+            ):
+                members.append(site)
+                break
+        else:
+            bins[key].append(len(groups))
+            groups.append((coords, [site]))
+    return groups
+
+
+def _overoccupancy_warning(groups: list[_SiteGroup]) -> str | None:
+    totals = [math.fsum(float(site.occ) for site in members) for _, members in groups]
+    count = sum(total > 1.0 + _OCCUPANCY_TOL for total in totals)
+    if not count:
+        return None
+    index = totals.index(max(totals))
+    position = ", ".join(f"{v:.6g}" for v in groups[index][0])
+    return (
+        f"Possible over-occupancy after symmetry expansion at {count} periodic "
+        f"position{'s' if count != 1 else ''} (maximum {totals[index]:.8g} at fractional "
+        f"coordinates {position}). Check for duplicate symmetry-equivalent CIF sites "
+        "before using intensities, unit-cell mass or density. Input occupancies were retained."
+    )
+
+
 def _spglib_crosscheck(
     small: gemmi.SmallStructure,
     declared_number: int,
     declared_symbol: str = "",
+    *,
+    groups: list[_SiteGroup] | None = None,
 ) -> tuple[int | None, str | None, str]:
     try:
         import spglib  # type: ignore[import-not-found]
@@ -199,32 +249,18 @@ def _spglib_crosscheck(
         return None, None, "not_available"
 
     try:
-        sites = list(small.get_all_unit_cell_sites())
-        if not sites:
+        if groups is None:
+            groups = _group_expanded_sites(list(small.get_all_unit_cell_sites()))
+        if not groups:
             return None, None, "failed"
         lattice = np.asarray(small.cell.orth.mat, dtype=float).T
-        grouped_positions: list[list[float]] = []
-        site_compositions: list[list[tuple[int, float]]] = []
-        for site in sites:
-            coords = (site.fract.x % 1.0, site.fract.y % 1.0, site.fract.z % 1.0)
-            entry = (int(site.element.atomic_number), round(float(site.occ), 5))
-            group_idx: int | None = None
-            for idx, existing in enumerate(grouped_positions):
-                if all(
-                    min(abs(c - e), 1.0 - abs(c - e)) < 1e-4
-                    for c, e in zip(coords, existing, strict=True)
-                ):
-                    group_idx = idx
-                    break
-            if group_idx is None:
-                grouped_positions.append([coords[0], coords[1], coords[2]])
-                site_compositions.append([entry])
-            else:
-                site_compositions[group_idx].append(entry)
-        positions = np.asarray(grouped_positions, dtype=float)
+        positions = np.asarray([position for position, _ in groups], dtype=float)
         species_ids: dict[tuple[tuple[int, float], ...], int] = {}
         atomic_number_list: list[int] = []
-        for composition in site_compositions:
+        for _, members in groups:
+            composition = [
+                (int(site.element.atomic_number), round(float(site.occ), 5)) for site in members
+            ]
             signature = tuple(sorted(composition))
             if signature not in species_ids:
                 species_ids[signature] = len(species_ids) + 1
@@ -384,10 +420,14 @@ def load_structure(cif_path: str | Path) -> StructureRecord:
             "reported intensities represent the average CIF structure."
         )
 
+    groups = _group_expanded_sites(expanded_sites)
+    if note := _overoccupancy_warning(groups):
+        warnings.append(note)
     detected_number, detected_symbol, crosscheck = _spglib_crosscheck(
         small,
         int(space_group.number),
         space_group.xhm(),
+        groups=groups,
     )
     if crosscheck == "mismatch":
         warnings.append(

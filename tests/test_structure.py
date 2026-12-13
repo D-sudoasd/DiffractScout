@@ -597,3 +597,78 @@ Al1 Al 0 0 0 1
     assert structure.source_metadata["space_group_resolution_source"] == "cif_symbol"
     with pytest.raises(ValueError, match="unit-cell metric is incompatible"):
         simulate_powder_pattern(structure, AnalysisSettings())
+
+
+def _write_occupancy_example(path: Path, group: str, rows: str) -> bytes:
+    raw = f"""data_positions
+_cell_length_a 4
+_cell_length_b 4
+_cell_length_c 4
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M '{group}'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+{rows}
+""".encode()
+    path.write_bytes(raw)
+    return raw
+
+
+def test_overoccupancy_after_symmetry_expansion_preserves_declared_sites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The three face centres already belong to a single orbit of P 2 3.
+    path = tmp_path / "faces.cif"
+    raw = _write_occupancy_example(
+        path, "P 2 3",
+        "Al1 Al 0 0 0 1\nAl2 Al 0.5 0.5 0 1\nAl3 Al 0 0.5 0.5 1\nAl4 Al 0.5 0 0.5 1",
+    )
+    monkeypatch.setitem(sys.modules, "spglib", None)
+    loaded = load_structure(path)
+    assert path.read_bytes() == raw
+    assert loaded.site_count_asymmetric == 4 and loaded.site_count_unit_cell == 10
+    assert not loaded.has_partial_occupancy
+    assert all(site.occ == 1.0 for site in loaded.small_structure.sites)
+    alerts = [note for note in loaded.warnings if "over-occupancy" in note]
+    assert len(alerts) == 1
+    assert "3 periodic positions" in alerts[0] and "maximum 3 " in alerts[0]
+    assert "intensities" in alerts[0] and "density" in alerts[0]
+
+
+@pytest.mark.parametrize(
+    ("fraction", "x", "expected"),
+    [(0.5, 1.0, False), (0.500005, 0.0, False), (0.25, 0.0, False),
+     (0.6, -0.00005, True), (0.6, 0.0001, False)],
+)
+def test_overoccupancy_respects_periodic_mixtures_and_tolerances(
+    tmp_path: Path, fraction: float, x: float, expected: bool
+) -> None:
+    path = tmp_path / "mixed.cif"
+    _write_occupancy_example(path, "P 1", f"Fe1 Fe 0 0 0 0.5\nCr1 Cr {x} 0 0 {fraction}")
+    record = load_structure(path)
+    assert record.has_partial_occupancy
+    assert any("Partial occupancies" in note for note in record.warnings)
+    assert any("over-occupancy" in note for note in record.warnings) is expected
+
+
+def test_position_grouping_wraps_all_axes_and_keeps_the_first_match() -> None:
+    from diffractscout.structure import _group_expanded_sites
+
+    # A point can lie in two neighbourhoods. Take the first matching representative,
+    # including across the origin, without chaining near neighbours.
+    sites = []
+    for x in (0.00015, 0.0, 0.000075, 0.99995, 0.99989):
+        site = gemmi.SmallStructure.Site()
+        site.fract = gemmi.Fractional(x, x, x)
+        sites.append(site)
+    groups = _group_expanded_sites(sites)
+    assert [members for _, members in groups] == [
+        [sites[0], sites[2]], [sites[1], sites[3]], [sites[4]]
+    ]
